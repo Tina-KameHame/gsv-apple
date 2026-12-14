@@ -16,9 +16,11 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
 
     private struct State: Sendable {
         var currentUtteranceID: UUID?
-        var currentGenerationID: UInt64 = 0
+        var currentPlayerGenerationID: UInt64?
+        var highestPlayerGenerationID: UInt64 = 0
         var currentToken: GSVCancellationToken?
-        var finishedResults: [UUID: SynthesisResult] = [:]
+        var currentTerminalGate: TerminalEventGate?
+        var finishedResults: [UInt64: SynthesisResult] = [:]
     }
 
     private struct Callbacks: Sendable {
@@ -88,13 +90,13 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
     ///
     /// - Parameters:
     ///   - utteranceID: Candidate utterance identifier.
-    ///   - generationID: Optional generation guard.
+    ///   - generationID: Optional player generation guard.
     /// - Returns: `true` if currently active.
     public func isUtteranceActive(_ utteranceID: UUID, generationID: UInt64? = nil) -> Bool {
         stateLock.withLock { state in
             guard state.currentUtteranceID == utteranceID else { return false }
             if let generationID {
-                return state.currentGenerationID == generationID
+                return state.currentPlayerGenerationID == generationID
             }
             return true
         }
@@ -105,6 +107,11 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
         stateLock.withLock { $0.currentUtteranceID }
     }
 
+    /// Return the player generation ID associated with the currently active utterance, or `nil` when idle.
+    public func activeGenerationID() -> UInt64? {
+        stateLock.withLock { $0.currentPlayerGenerationID }
+    }
+
     /// Return the current hardware-anchored playback sample offset for the active utterance.
     public func currentPlaybackSample() -> Int64? {
         currentClockAnchor()?.playedSamples
@@ -112,9 +119,17 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
 
     /// Return the latest hardware-anchored playback clock snapshot for the active utterance.
     public func currentClockAnchor() -> PlaybackClockAnchor? {
-        guard let activeID = activeUtteranceID(),
+        let active: (UUID, UInt64)? = stateLock.withLock { state in
+            guard let uid = state.currentUtteranceID,
+                  let genID = state.currentPlayerGenerationID else {
+                return nil
+            }
+            return (uid, genID)
+        }
+        guard let (activeID, activeGenID) = active,
               let anchor = player.currentClockAnchor(),
-              anchor.utteranceID == activeID else {
+              anchor.utteranceID == activeID,
+              anchor.generationID == activeGenID else {
             return nil
         }
         return anchor
@@ -140,22 +155,35 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
         onBeforeEnqueueChunk: (@Sendable (AudioChunk) throws -> Void)? = nil
     ) -> UUID {
         let token = GSVCancellationToken()
+        let terminalGate = TerminalEventGate()
 
         // Preempt player first so any exiting predecessor calling `cancelIfActive` cannot
         // race ahead of this newer generation.
         let generationID = player.startUtterance(utteranceID, cancellationToken: token)
 
-        let previousToken: GSVCancellationToken? = stateLock.withLock { state in
-            let prev = state.currentToken
-            if let prevID = state.currentUtteranceID {
-                state.finishedResults.removeValue(forKey: prevID)
+        let (accepted, previousToken): (Bool, GSVCancellationToken?) = stateLock.withLock { state in
+            guard generationID > state.highestPlayerGenerationID else {
+                return (false, nil)
             }
+            let prev = state.currentToken
+            if let prevGen = state.currentPlayerGenerationID {
+                state.finishedResults.removeValue(forKey: prevGen)
+            }
+            state.highestPlayerGenerationID = generationID
             state.currentUtteranceID = utteranceID
-            state.currentGenerationID = generationID
+            state.currentPlayerGenerationID = generationID
             state.currentToken = token
-            return prev
+            state.currentTerminalGate = terminalGate
+            return (true, prev)
         }
         previousToken?.cancel()
+        if !accepted {
+            token.cancel()
+            if terminalGate.claim(), let cancelCb = onSpeechCancelled {
+                callbackQueue.async { cancelCb(utteranceID) }
+            }
+            return utteranceID
+        }
 
         let streamErrorBox = StreamErrorBox()
 
@@ -201,17 +229,28 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
 
                 switch result {
                 case .success(let synthResult):
-                    guard !token.isCancelled,
-                          self.isUtteranceActive(utteranceID, generationID: generationID) else {
-                        if let cancelCb = self.onSpeechCancelled {
+                    let stillActive: Bool = self.stateLock.withLock { state in
+                        guard state.currentUtteranceID == utteranceID,
+                              state.currentPlayerGenerationID == generationID else {
+                            return false
+                        }
+                        if token.isCancelled {
+                            state.currentUtteranceID = nil
+                            state.currentPlayerGenerationID = nil
+                            state.currentToken = nil
+                            state.currentTerminalGate = nil
+                            _ = state.finishedResults.removeValue(forKey: generationID)
+                            return false
+                        }
+                        state.finishedResults[generationID] = synthResult
+                        return true
+                    }
+                    guard stillActive else {
+                        self.player.cancelIfActive(utteranceID: utteranceID, generationID: generationID)
+                        if terminalGate.claim(), let cancelCb = self.onSpeechCancelled {
                             self.callbackQueue.async { cancelCb(utteranceID) }
                         }
                         return
-                    }
-                    self.stateLock.withLock { state in
-                        if state.currentUtteranceID == utteranceID && state.currentGenerationID == generationID {
-                            state.finishedResults[utteranceID] = synthResult
-                        }
                     }
                     self.player.markProducerFinished(utteranceID: utteranceID, generationID: generationID)
                     if let prodCb = self.onProducerFinished {
@@ -231,13 +270,16 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
 
                     self.player.cancelIfActive(utteranceID: utteranceID, generationID: generationID)
                     self.stateLock.withLock { state in
-                        if state.currentUtteranceID == utteranceID && state.currentGenerationID == generationID {
+                        if state.currentUtteranceID == utteranceID && state.currentPlayerGenerationID == generationID {
                             state.currentUtteranceID = nil
+                            state.currentPlayerGenerationID = nil
                             state.currentToken = nil
-                            _ = state.finishedResults.removeValue(forKey: utteranceID)
+                            state.currentTerminalGate = nil
+                            _ = state.finishedResults.removeValue(forKey: generationID)
                         }
                     }
 
+                    guard terminalGate.claim() else { return }
                     if isCancellation {
                         if let cancelCb = self.onSpeechCancelled {
                             self.callbackQueue.async { cancelCb(utteranceID) }
@@ -254,30 +296,40 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
 
     /// Immediately halt active playback, clear queued buffers, and cancel active synthesis.
     public func stop() {
+        let stoppedGeneration = player.stopReturningGeneration()
         let tokenToCancel: GSVCancellationToken? = stateLock.withLock { state in
-            let token = state.currentToken
-            if let id = state.currentUtteranceID {
-                state.finishedResults.removeValue(forKey: id)
+            guard stoppedGeneration >= state.highestPlayerGenerationID else {
+                return nil
             }
+            let token = state.currentToken
+            if let prevGen = state.currentPlayerGenerationID {
+                state.finishedResults.removeValue(forKey: prevGen)
+            }
+            state.highestPlayerGenerationID = stoppedGeneration
             state.currentUtteranceID = nil
-            state.currentGenerationID &+= 1
+            state.currentPlayerGenerationID = nil
             state.currentToken = nil
+            state.currentTerminalGate = nil
             return token
         }
         tokenToCancel?.cancel()
-        player.stop()
     }
 
-    /// Block until all pending coordinator event callbacks have drained (useful in deterministic tests).
+    /// Block until all pending player and coordinator event callbacks have drained (useful in deterministic tests).
     public func flushCallbacks() {
+        player.flushCallbacks()
         callbackQueue.sync {}
     }
 
     private func wirePlayerCallbacks() {
-        player.onStarvationChanged = { [weak self] utteranceID, isStarved, count in
-            guard let self, self.isUtteranceActive(utteranceID) else { return }
+        player.onStarvationChangedWithGeneration = { [weak self] utteranceID, playerGenerationID, isStarved, count in
+            guard let self,
+                  self.isUtteranceActive(utteranceID, generationID: playerGenerationID) else {
+                return
+            }
             if let anchor = self.player.currentClockAnchor(),
                anchor.utteranceID == utteranceID,
+               anchor.generationID == playerGenerationID,
                let anchorCb = self.onClockAnchorUpdate {
                 self.callbackQueue.async { anchorCb(anchor) }
             }
@@ -286,22 +338,61 @@ public final class StreamingSynthesizerCoordinator<Pipeline: ModelFamilyPipeline
             }
         }
 
-        player.onPlaybackCompleted = { [weak self] utteranceID in
+        player.onPlaybackCompletedWithGeneration = { [weak self] utteranceID, playerGenerationID in
             guard let self else { return }
-            let completedResult: (shouldEmit: Bool, result: SynthesisResult?) = self.stateLock.withLock { state in
-                guard state.currentUtteranceID == utteranceID else {
-                    return (false, nil)
+            let completedOutcome: (gate: TerminalEventGate?, result: SynthesisResult?) = self.stateLock.withLock { state in
+                guard state.currentUtteranceID == utteranceID,
+                      state.currentPlayerGenerationID == playerGenerationID else {
+                    return (nil, nil)
                 }
-                let res = state.finishedResults.removeValue(forKey: utteranceID)
+                let res = state.finishedResults.removeValue(forKey: playerGenerationID)
+                let gate = state.currentTerminalGate
                 state.currentUtteranceID = nil
+                state.currentPlayerGenerationID = nil
                 state.currentToken = nil
-                return (true, res)
+                state.currentTerminalGate = nil
+                return (gate, res)
             }
-            guard completedResult.shouldEmit else { return }
+            guard let gate = completedOutcome.gate, gate.claim() else { return }
             if let finishCb = self.onSpeechFinished {
-                let finalResult = completedResult.result
+                let finalResult = completedOutcome.result
                 self.callbackQueue.async { finishCb(utteranceID, finalResult) }
             }
+        }
+
+        player.onPlaybackInterrupted = { [weak self] utteranceID, playerGenerationID in
+            guard let self else { return }
+            let interruptedGate: TerminalEventGate? = self.stateLock.withLock { state in
+                guard state.currentUtteranceID == utteranceID,
+                      state.currentPlayerGenerationID == playerGenerationID else {
+                    return nil
+                }
+                _ = state.finishedResults.removeValue(forKey: playerGenerationID)
+                let gate = state.currentTerminalGate
+                state.currentUtteranceID = nil
+                state.currentPlayerGenerationID = nil
+                state.currentToken = nil
+                state.currentTerminalGate = nil
+                return gate
+            }
+            guard let gate = interruptedGate, gate.claim() else { return }
+            if let cancelCb = self.onSpeechCancelled {
+                self.callbackQueue.async { cancelCb(utteranceID) }
+            }
+        }
+    }
+}
+
+private final class TerminalEventGate: @unchecked Sendable {
+    private let claimed = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    func claim() -> Bool {
+        claimed.withLock { alreadyClaimed in
+            if alreadyClaimed {
+                return false
+            }
+            alreadyClaimed = true
+            return true
         }
     }
 }

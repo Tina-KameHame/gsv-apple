@@ -75,7 +75,10 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         var onPCMChunkScheduled: (@Sendable (AudioChunk) -> Void)?
         var onPlaybackStarted: (@Sendable (UUID) -> Void)?
         var onStarvationChanged: (@Sendable (UUID, Bool, Int) -> Void)?
+        var onStarvationChangedWithGeneration: (@Sendable (UUID, UInt64, Bool, Int) -> Void)?
         var onPlaybackCompleted: (@Sendable (UUID) -> Void)?
+        var onPlaybackCompletedWithGeneration: (@Sendable (UUID, UInt64) -> Void)?
+        var onPlaybackInterrupted: (@Sendable (UUID, UInt64) -> Void)?
         var onEngineConfigurationChanged: (@Sendable () -> Void)?
         var onEngineRecoveryFailed: (@Sendable (Error) -> Void)?
     }
@@ -119,9 +122,31 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         set { callbackLock.withLock { $0.onStarvationChanged = newValue } }
     }
 
+    /// Generation-tagged callback fired when buffer underrun starvation starts or clears:
+    /// `(utteranceID, generationID, isStarved, count)`.
+    public var onStarvationChangedWithGeneration: (@Sendable (UUID, UInt64, Bool, Int) -> Void)? {
+        get { callbackLock.withLock { $0.onStarvationChangedWithGeneration } }
+        set { callbackLock.withLock { $0.onStarvationChangedWithGeneration = newValue } }
+    }
+
     public var onPlaybackCompleted: (@Sendable (UUID) -> Void)? {
         get { callbackLock.withLock { $0.onPlaybackCompleted } }
         set { callbackLock.withLock { $0.onPlaybackCompleted = newValue } }
+    }
+
+    /// Generation-tagged callback fired when an utterance completes audio drain: `(utteranceID, generationID)`.
+    public var onPlaybackCompletedWithGeneration: (@Sendable (UUID, UInt64) -> Void)? {
+        get { callbackLock.withLock { $0.onPlaybackCompletedWithGeneration } }
+        set { callbackLock.withLock { $0.onPlaybackCompletedWithGeneration = newValue } }
+    }
+
+    /// Callback fired when `recoverAudioEngine()` tears down an active or `.drainingTail` utterance:
+    /// `(utteranceID, generationID)`.
+    ///
+    /// Intentional `stop()`, `cancelIfActive(...)`, and `startUtterance(...)` preemption do not invoke this hook.
+    public var onPlaybackInterrupted: (@Sendable (UUID, UInt64) -> Void)? {
+        get { callbackLock.withLock { $0.onPlaybackInterrupted } }
+        set { callbackLock.withLock { $0.onPlaybackInterrupted = newValue } }
     }
 
     public var onEngineConfigurationChanged: (@Sendable () -> Void)? {
@@ -478,8 +503,16 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         if notifyStarted, let cb = onPlaybackStarted {
             callbackQueue.async { cb(utteranceID) }
         }
-        if let starvCount = notifyStarvationCleared, let cb = onStarvationChanged {
-            callbackQueue.async { cb(utteranceID, false, starvCount) }
+        if let starvCount = notifyStarvationCleared {
+            let (legacyCb, genCb) = callbackLock.withLock {
+                ($0.onStarvationChanged, $0.onStarvationChangedWithGeneration)
+            }
+            if legacyCb != nil || genCb != nil {
+                callbackQueue.async {
+                    genCb?(utteranceID, expectedGeneration, false, starvCount)
+                    legacyCb?(utteranceID, false, starvCount)
+                }
+            }
         }
     }
 
@@ -490,6 +523,7 @@ public final class AudioStreamPlayer: @unchecked Sendable {
     ///   - generationID: Optional generation guard to ignore stale completion calls.
     public func markProducerFinished(utteranceID: UUID, generationID: UInt64? = nil) {
         var shouldComplete = false
+        var completedGeneration: UInt64 = 0
         var observerToRemove: UUID?
         var tokenForObserver: GSVCancellationToken?
 
@@ -501,11 +535,14 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         }
         producerFinished = true
         if pendingBufferCount == 0 {
+            completedGeneration = activeGenerationID
             isPlaying = false
             isStarved = false
             shouldComplete = true
             observerToRemove = activeCancellationObserverID
             tokenForObserver = activeCancellationToken
+            activeUtteranceID = nil
+            activeCancellationToken = nil
             activeCancellationObserverID = nil
         }
         stateCondition.broadcast()
@@ -514,8 +551,17 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         if let obs = observerToRemove {
             tokenForObserver?.removeCancellationHandler(obs)
         }
-        if shouldComplete, let cb = onPlaybackCompleted {
-            callbackQueue.async { cb(utteranceID) }
+        if shouldComplete {
+            let finalGeneration = completedGeneration
+            let (legacyCb, genCb) = callbackLock.withLock {
+                ($0.onPlaybackCompleted, $0.onPlaybackCompletedWithGeneration)
+            }
+            if legacyCb != nil || genCb != nil {
+                callbackQueue.async {
+                    genCb?(utteranceID, finalGeneration)
+                    legacyCb?(utteranceID)
+                }
+            }
         }
     }
 
@@ -561,16 +607,25 @@ public final class AudioStreamPlayer: @unchecked Sendable {
 
     /// Immediately halt playback, flush queued buffers, cancel the active token, and wake waiters.
     public func stop() {
+        _ = stopReturningGeneration()
+    }
+
+    /// Internal stop variant returning the newly incremented generation ID so
+    /// ``StreamingSynthesizerCoordinator`` can linearize `stop()` against concurrent `speak()` calls.
+    @discardableResult
+    internal func stopReturningGeneration() -> UInt64 {
         var tokenToCancel: GSVCancellationToken?
         var observerToRemove: UUID?
+        let stoppedGeneration: UInt64
 
         controlLock.lock()
         stateCondition.lock()
         tokenToCancel = activeCancellationToken
         observerToRemove = activeCancellationObserverID
         nextGenerationCounter &+= 1
+        stoppedGeneration = nextGenerationCounter
         activeUtteranceID = nil
-        activeGenerationID = nextGenerationCounter
+        activeGenerationID = stoppedGeneration
         activeCancellationToken = nil
         activeCancellationObserverID = nil
         pendingBufferCount = 0
@@ -595,11 +650,14 @@ public final class AudioStreamPlayer: @unchecked Sendable {
             tokenToCancel?.removeCancellationHandler(obs)
         }
         tokenToCancel?.cancel()
+        return stoppedGeneration
     }
 
     public func recoverAudioEngine() throws {
         var oldTokenToCancel: GSVCancellationToken?
         var oldObserverToRemove: UUID?
+        var interruptedUtteranceID: UUID?
+        var interruptedGenerationID: UInt64 = 0
         var recoveryError: Error?
 
         controlLock.lock()
@@ -607,6 +665,10 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         stateCondition.lock()
         oldTokenToCancel = activeCancellationToken
         oldObserverToRemove = activeCancellationObserverID
+        if let activeID = activeUtteranceID {
+            interruptedUtteranceID = activeID
+            interruptedGenerationID = activeGenerationID
+        }
         nextGenerationCounter &+= 1
         activeUtteranceID = nil
         activeGenerationID = nextGenerationCounter
@@ -666,6 +728,12 @@ public final class AudioStreamPlayer: @unchecked Sendable {
             oldTokenToCancel?.removeCancellationHandler(obs)
         }
         oldTokenToCancel?.cancel()
+
+        if let interruptedID = interruptedUtteranceID,
+           let interruptedCb = onPlaybackInterrupted {
+            let interruptedGen = interruptedGenerationID
+            callbackQueue.async { interruptedCb(interruptedID, interruptedGen) }
+        }
 
         if let recoveryError {
             if let gsvError = recoveryError as? GSVError {
@@ -816,6 +884,15 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         )
     }
 
+    /// Block until all pending player event callbacks have drained (useful in deterministic tests).
+    public func flushCallbacks() {
+        callbackQueue.sync {}
+    }
+
+    internal func flushControlQueue() {
+        controlDispatchQueue.sync {}
+    }
+
     /// Return current pending buffer count, generation ID, and starvation telemetry for tests.
     public func diagnosticsSnapshot() -> (
         generationID: UInt64,
@@ -946,6 +1023,8 @@ public final class AudioStreamPlayer: @unchecked Sendable {
                 playbackCompleted = true
                 observerToRemove = activeCancellationObserverID
                 tokenForObserver = activeCancellationToken
+                activeUtteranceID = nil
+                activeCancellationToken = nil
                 activeCancellationObserverID = nil
             } else if !userPaused {
                 isStarved = true
@@ -967,13 +1046,27 @@ public final class AudioStreamPlayer: @unchecked Sendable {
                     generationID: generationID
                 )
             }
-            if let cb = onStarvationChanged {
-                callbackQueue.async { cb(utteranceID, true, count) }
+            let (legacyCb, genCb) = callbackLock.withLock {
+                ($0.onStarvationChanged, $0.onStarvationChangedWithGeneration)
+            }
+            if legacyCb != nil || genCb != nil {
+                callbackQueue.async {
+                    genCb?(utteranceID, generationID, true, count)
+                    legacyCb?(utteranceID, true, count)
+                }
             }
         }
 
-        if playbackCompleted, let cb = onPlaybackCompleted {
-            callbackQueue.async { cb(utteranceID) }
+        if playbackCompleted {
+            let (legacyCb, genCb) = callbackLock.withLock {
+                ($0.onPlaybackCompleted, $0.onPlaybackCompletedWithGeneration)
+            }
+            if legacyCb != nil || genCb != nil {
+                callbackQueue.async {
+                    genCb?(utteranceID, generationID)
+                    legacyCb?(utteranceID)
+                }
+            }
         }
     }
 

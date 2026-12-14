@@ -376,4 +376,544 @@ final class AudioPlayerHardeningTests: XCTestCase {
         wait(for: [finalSpeechExp], timeout: 5.0)
         XCTAssertNil(coordinator.activeUtteranceID())
     }
+
+    func testSameUUIDABAPreemptionRejectsStaleCompletionStarvationAndInterruption() throws {
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+            sampleRate: 32_000,
+            hopSamples: 640,
+            coreFrames: 8,
+            haloFrames: 12,
+            receptiveFieldFrames: 11
+        )
+        tempDirs.append(bundleURL)
+
+        let pipeline = try MockFamilyPipeline(
+            manifest: manifest,
+            bundleURL: bundleURL,
+            backend: MockBackend(targetSemanticTokens: 12, hopSamples: 640, receptiveFieldFrames: 11),
+            frontend: MockTextFrontend(phonesPerSegment: 6),
+            memoryManager: MemoryBudgetManager<MockBackend>(policy: manifest.memoryPolicy)
+        )
+        let worker = SerialSynthesisWorker(pipeline: pipeline)
+        let player = try AudioStreamPlayer(
+            manifest: manifest,
+            mode: .manualRender,
+            maxPendingChunks: 4,
+            sessionOwnership: .hostManaged
+        )
+        let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
+
+        let idA = UUID()
+        let idB = UUID()
+
+        let a1Entered = DispatchSemaphore(value: 0)
+        let releaseA1 = DispatchSemaphore(value: 0)
+
+        let a2ProducerExp = expectation(description: "A2 producer finished")
+        let a2FinishedExp = expectation(description: "A2 playback finished")
+        a2FinishedExp.assertForOverFulfill = true
+
+        struct RecordedEvents: Sendable {
+            var trackActive = false
+            var starvationEvents: [(UUID, Bool, Int)] = []
+            var finishedEvents: [(UUID, Int?)] = []
+            var cancelledEvents: [UUID] = []
+            var clockAnchors: [PlaybackClockAnchor] = []
+        }
+        let events = OSAllocatedUnfairLock(initialState: RecordedEvents())
+
+        coordinator.onProducerFinished = { uid in
+            let isTracking = events.withLock { $0.trackActive }
+            if isTracking && uid == idA {
+                a2ProducerExp.fulfill()
+            }
+        }
+        coordinator.onStarvationChanged = { uid, starved, count in
+            events.withLock { state in
+                if state.trackActive {
+                    state.starvationEvents.append((uid, starved, count))
+                }
+            }
+        }
+        coordinator.onClockAnchorUpdate = { anchor in
+            events.withLock { state in
+                if state.trackActive {
+                    state.clockAnchors.append(anchor)
+                }
+            }
+        }
+        coordinator.onSpeechCancelled = { uid in
+            events.withLock { state in
+                if state.trackActive {
+                    state.cancelledEvents.append(uid)
+                }
+            }
+        }
+        coordinator.onSpeechFinished = { uid, result in
+            events.withLock { state in
+                if state.trackActive {
+                    state.finishedEvents.append((uid, result?.sampleRate))
+                }
+            }
+            if uid == idA {
+                a2FinishedExp.fulfill()
+            }
+        }
+
+        // Start A (gen1) and pause its worker before chunk 0 enqueue.
+        coordinator.speak(text: "utterance A1", seed: 1, utteranceID: idA) { _ in
+            a1Entered.signal()
+            _ = releaseA1.wait(timeout: .now() + 5.0)
+        }
+        XCTAssertEqual(a1Entered.wait(timeout: .now() + 5.0), .success)
+        let genA1 = try XCTUnwrap(coordinator.activeGenerationID())
+
+        // Preempt with B (gen2).
+        coordinator.speak(text: "utterance B", seed: 2, utteranceID: idB)
+        let genB = try XCTUnwrap(coordinator.activeGenerationID())
+        XCTAssertGreaterThan(genB, genA1)
+
+        // Restart with the EXACT SAME UUID `idA` (gen3).
+        events.withLock { $0.trackActive = true }
+        coordinator.speak(text: "utterance A2", seed: 3, utteranceID: idA)
+        let genA2 = try XCTUnwrap(coordinator.activeGenerationID())
+        XCTAssertGreaterThan(genA2, genB)
+        XCTAssertEqual(coordinator.activeUtteranceID(), idA)
+
+        // Release A1 so A1 & B exit cooperatively while A2 synthesizes to `.drainingTail`.
+        releaseA1.signal()
+        wait(for: [a2ProducerExp], timeout: 5.0)
+        coordinator.flushCallbacks()
+
+        // Reset tracked event counters now that A2 is cleanly in `.drainingTail`.
+        events.withLock { state in
+            state.starvationEvents.removeAll()
+            state.finishedEvents.removeAll()
+            state.cancelledEvents.removeAll()
+            state.clockAnchors.removeAll()
+        }
+        XCTAssertEqual(coordinator.activeUtteranceID(), idA)
+        XCTAssertEqual(coordinator.activeGenerationID(), genA2)
+        XCTAssertGreaterThan(player.diagnosticsSnapshot().pendingChunks, 0)
+
+        // Deterministically deliver stale callbacks tagged with (idA, genA1).
+        player.onStarvationChangedWithGeneration?(idA, genA1, true, 1)
+        player.onPlaybackCompletedWithGeneration?(idA, genA1)
+        player.onPlaybackInterrupted?(idA, genA1)
+        coordinator.flushCallbacks()
+
+        // Coordinator must ignore all stale (idA, genA1) callbacks; A2 remains active.
+        XCTAssertEqual(coordinator.activeUtteranceID(), idA)
+        XCTAssertEqual(coordinator.activeGenerationID(), genA2)
+        let staleSnapshot = events.withLock { $0 }
+        XCTAssertTrue(staleSnapshot.starvationEvents.isEmpty, "Stale (A, gen1) starvation must be rejected")
+        XCTAssertTrue(staleSnapshot.finishedEvents.isEmpty, "Stale (A, gen1) completion must be rejected")
+        XCTAssertTrue(staleSnapshot.cancelledEvents.isEmpty, "Stale (A, gen1) interruption must be rejected")
+        XCTAssertTrue(staleSnapshot.clockAnchors.isEmpty, "Stale (A, gen1) starvation must not emit clock anchors")
+
+        let activeAnchor = try XCTUnwrap(coordinator.currentClockAnchor())
+        XCTAssertEqual(activeAnchor.utteranceID, idA)
+        XCTAssertEqual(activeAnchor.generationID, genA2)
+
+        // Now drain A2 legitimately via manualRender and assert single completion.
+        for _ in 0..<24 {
+            _ = try player.renderManualFrames(4096)
+        }
+        wait(for: [a2FinishedExp], timeout: 5.0)
+        coordinator.flushCallbacks()
+
+        let finalSnapshot = events.withLock { $0 }
+        XCTAssertEqual(finalSnapshot.finishedEvents.count, 1)
+        XCTAssertEqual(finalSnapshot.finishedEvents.first?.0, idA)
+        XCTAssertEqual(finalSnapshot.finishedEvents.first?.1, 32_000)
+        XCTAssertTrue(finalSnapshot.cancelledEvents.isEmpty)
+        XCTAssertNil(coordinator.activeUtteranceID())
+        XCTAssertNil(coordinator.activeGenerationID())
+
+        // Engine recovery while idle after normal completion must NOT fire spurious interruption/cancellation.
+        try player.recoverAudioEngine()
+        coordinator.flushCallbacks()
+        XCTAssertTrue(events.withLock { $0.cancelledEvents }.isEmpty)
+    }
+
+    func testDrainingTailEngineRecoveryNotifiesTerminalCancellation() throws {
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+            sampleRate: 32_000,
+            hopSamples: 640,
+            coreFrames: 8,
+            haloFrames: 12,
+            receptiveFieldFrames: 11
+        )
+        tempDirs.append(bundleURL)
+
+        let pipeline = try MockFamilyPipeline(
+            manifest: manifest,
+            bundleURL: bundleURL,
+            backend: MockBackend(targetSemanticTokens: 12, hopSamples: 640, receptiveFieldFrames: 11),
+            frontend: MockTextFrontend(phonesPerSegment: 6),
+            memoryManager: MemoryBudgetManager<MockBackend>(policy: manifest.memoryPolicy)
+        )
+        let worker = SerialSynthesisWorker(pipeline: pipeline)
+        let player = try AudioStreamPlayer(
+            manifest: manifest,
+            mode: .manualRender,
+            maxPendingChunks: 4,
+            sessionOwnership: .hostManaged
+        )
+        let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
+
+        struct Counts: Sendable {
+            var cancelled: [UUID] = []
+            var finished: [UUID] = []
+            var failed: [UUID] = []
+        }
+        let counts = OSAllocatedUnfairLock(initialState: Counts())
+        coordinator.onSpeechCancelled = { uid in counts.withLock { $0.cancelled.append(uid) } }
+        coordinator.onSpeechFinished = { uid, _ in counts.withLock { $0.finished.append(uid) } }
+        coordinator.onSpeechFailed = { uid, _ in counts.withLock { $0.failed.append(uid) } }
+
+        // Case 1: Direct `recoverAudioEngine()` while in `.drainingTail`.
+        let id1 = UUID()
+        let prod1 = expectation(description: "Utterance 1 entered drainingTail")
+        coordinator.onProducerFinished = { uid in
+            if uid == id1 { prod1.fulfill() }
+        }
+        coordinator.speak(text: "draining tail direct recovery", seed: 11, utteranceID: id1)
+        wait(for: [prod1], timeout: 5.0)
+        coordinator.flushCallbacks()
+
+        XCTAssertEqual(coordinator.activeUtteranceID(), id1)
+        XCTAssertGreaterThan(player.diagnosticsSnapshot().pendingChunks, 0)
+
+        try player.recoverAudioEngine()
+        coordinator.flushCallbacks()
+
+        let afterDirect = counts.withLock { $0 }
+        XCTAssertEqual(afterDirect.cancelled, [id1], "Direct recovery in .drainingTail must emit exactly one cancellation")
+        XCTAssertTrue(afterDirect.finished.isEmpty)
+        XCTAssertTrue(afterDirect.failed.isEmpty)
+        XCTAssertNil(coordinator.activeUtteranceID())
+        XCTAssertNil(coordinator.activeGenerationID())
+
+        // Case 2: Asynchronous `handleEngineConfigurationChange()` while in `.drainingTail`.
+        let id2 = UUID()
+        let prod2 = expectation(description: "Utterance 2 entered drainingTail")
+        coordinator.onProducerFinished = { uid in
+            if uid == id2 { prod2.fulfill() }
+        }
+        coordinator.speak(text: "draining tail config change", seed: 22, utteranceID: id2)
+        wait(for: [prod2], timeout: 5.0)
+        coordinator.flushCallbacks()
+
+        XCTAssertEqual(coordinator.activeUtteranceID(), id2)
+        XCTAssertGreaterThan(player.diagnosticsSnapshot().pendingChunks, 0)
+
+        player.handleEngineConfigurationChange()
+        player.flushControlQueue()
+        coordinator.flushCallbacks()
+
+        let afterConfigChange = counts.withLock { $0 }
+        XCTAssertEqual(afterConfigChange.cancelled, [id1, id2], "Config-change recovery in .drainingTail must emit exactly one cancellation")
+        XCTAssertTrue(afterConfigChange.finished.isEmpty)
+        XCTAssertTrue(afterConfigChange.failed.isEmpty)
+        XCTAssertNil(coordinator.activeUtteranceID())
+        XCTAssertNil(coordinator.activeGenerationID())
+    }
+
+    func testMidStreamEngineRecoverySingleTerminalNotificationAndNoSpuriousStopInterrupt() throws {
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+            sampleRate: 32_000,
+            hopSamples: 640,
+            coreFrames: 8,
+            haloFrames: 12,
+            receptiveFieldFrames: 11
+        )
+        tempDirs.append(bundleURL)
+
+        let pipeline = try MockFamilyPipeline(
+            manifest: manifest,
+            bundleURL: bundleURL,
+            backend: MockBackend(targetSemanticTokens: 20, hopSamples: 640, receptiveFieldFrames: 11),
+            frontend: MockTextFrontend(phonesPerSegment: 6),
+            memoryManager: MemoryBudgetManager<MockBackend>(policy: manifest.memoryPolicy)
+        )
+        let worker = SerialSynthesisWorker(pipeline: pipeline)
+        let shouldFailRecovery = OSAllocatedUnfairLock(initialState: false)
+        let player = try AudioStreamPlayer(
+            sampleRate: manifest.audio.sampleRate,
+            mode: .manualRender,
+            maxPendingChunks: 4,
+            sessionOwnership: .hostManaged,
+            sessionConfigurator: { },
+            engineStarter: { engine in
+                if shouldFailRecovery.withLock({ $0 }) {
+                    throw GSVError.audioFailure("Simulated mid-recovery start failure")
+                }
+                try engine.start()
+            }
+        )
+        let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
+
+        struct TerminalCounts: Sendable {
+            var cancelled = 0
+            var finished = 0
+            var failed = 0
+        }
+        let counts = OSAllocatedUnfairLock(initialState: TerminalCounts())
+        coordinator.onSpeechCancelled = { _ in counts.withLock { $0.cancelled += 1 } }
+        coordinator.onSpeechFinished = { _, _ in counts.withLock { $0.finished += 1 } }
+        coordinator.onSpeechFailed = { _, _ in counts.withLock { $0.failed += 1 } }
+
+        // Pause worker mid-stream inside onBeforeEnqueueChunk so recovery & worker cancellation race.
+        let enteredChunkHook = DispatchSemaphore(value: 0)
+        let releaseChunkHook = DispatchSemaphore(value: 0)
+        let hookInvoked = OSAllocatedUnfairLock(initialState: false)
+
+        let id1 = UUID()
+        coordinator.speak(text: "mid stream recovery", seed: 33, utteranceID: id1) { _ in
+            let first = hookInvoked.withLock { seen -> Bool in
+                if seen { return false }
+                seen = true
+                return true
+            }
+            if first {
+                enteredChunkHook.signal()
+                _ = releaseChunkHook.wait(timeout: .now() + 5.0)
+            }
+        }
+        XCTAssertEqual(enteredChunkHook.wait(timeout: .now() + 5.0), .success)
+
+        // Trigger engine recovery BEFORE releasing worker so `onPlaybackInterrupted` fires first.
+        try player.recoverAudioEngine()
+        coordinator.flushCallbacks()
+
+        // Release worker; it will observe cancellation and run its completion closure.
+        releaseChunkHook.signal()
+        worker.inferenceQueue.sync {}
+        coordinator.flushCallbacks()
+
+        let midCounts = counts.withLock { $0 }
+        XCTAssertEqual(midCounts.cancelled, 1, "Mid-stream recovery must deliver at-most-once terminal cancellation")
+        XCTAssertEqual(midCounts.finished, 0)
+        XCTAssertEqual(midCounts.failed, 0)
+        XCTAssertNil(coordinator.activeUtteranceID())
+
+        // Even when engine recovery throws during `.drainingTail`, active utterance still receives 1 terminal cancel.
+        counts.withLock { $0 = TerminalCounts() }
+        let id2 = UUID()
+        let prod2 = expectation(description: "Utterance 2 entered drainingTail before failed recovery")
+        coordinator.onProducerFinished = { uid in
+            if uid == id2 { prod2.fulfill() }
+        }
+        coordinator.speak(text: "draining tail failed recovery", seed: 44, utteranceID: id2)
+        wait(for: [prod2], timeout: 5.0)
+        coordinator.flushCallbacks()
+
+        shouldFailRecovery.withLock { $0 = true }
+        XCTAssertThrowsError(try player.recoverAudioEngine())
+        coordinator.flushCallbacks()
+
+        let failedRecCounts = counts.withLock { $0 }
+        XCTAssertEqual(failedRecCounts.cancelled, 1)
+        XCTAssertEqual(failedRecCounts.finished, 0)
+        XCTAssertEqual(failedRecCounts.failed, 0)
+        XCTAssertNil(coordinator.activeUtteranceID())
+
+        // Intentional stop() and cancelIfActive() must NOT emit onPlaybackInterrupted.
+        shouldFailRecovery.withLock { $0 = false }
+        try player.recoverAudioEngine()
+
+        let directPlayer = try AudioStreamPlayer(sampleRate: 32_000, mode: .manualRender, sessionOwnership: .hostManaged)
+        let interruptCount = OSAllocatedUnfairLock(initialState: 0)
+        directPlayer.onPlaybackInterrupted = { _, _ in
+            interruptCount.withLock { $0 += 1 }
+        }
+        let directID = UUID()
+        let gen = directPlayer.startUtterance(directID)
+        directPlayer.cancelIfActive(utteranceID: directID, generationID: gen)
+        _ = directPlayer.startUtterance(directID)
+        directPlayer.stop()
+        directPlayer.flushCallbacks()
+        XCTAssertEqual(interruptCount.withLock { $0 }, 0, "Intentional stop/cancelIfActive must not emit onPlaybackInterrupted")
+    }
+
+    func testCompletionSuccessObservingCancelledTokenClearsActiveStateBeforeCallback() throws {
+        // Trigger 1: `handleEngineConfigurationChange()` right after the final chunk is scheduled,
+        // while `player.callbackQueue` is paused inside `onEngineConfigurationChanged` so worker
+        // `completion(.success)` runs before `onPlaybackInterrupted`.
+        do {
+            let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+                sampleRate: 32_000,
+                hopSamples: 640,
+                coreFrames: 8,
+                haloFrames: 12,
+                receptiveFieldFrames: 11
+            )
+            tempDirs.append(bundleURL)
+
+            // Single-chunk utterance (`targetSemanticTokens: 8`, `coreFrames: 8`) so chunk 0 is the final chunk.
+            let pipeline = try MockFamilyPipeline(
+                manifest: manifest,
+                bundleURL: bundleURL,
+                backend: MockBackend(targetSemanticTokens: 8, hopSamples: 640, receptiveFieldFrames: 11),
+                frontend: MockTextFrontend(phonesPerSegment: 6),
+                memoryManager: MemoryBudgetManager<MockBackend>(policy: manifest.memoryPolicy)
+            )
+            let worker = SerialSynthesisWorker(pipeline: pipeline)
+            let player = try AudioStreamPlayer(
+                manifest: manifest,
+                mode: .manualRender,
+                maxPendingChunks: 4,
+                sessionOwnership: .hostManaged
+            )
+            let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
+
+            let pausePlayerCallbackQueue = DispatchSemaphore(value: 0)
+            let playerCallbackPaused = DispatchSemaphore(value: 0)
+
+            player.onEngineConfigurationChanged = {
+                playerCallbackPaused.signal()
+                _ = pausePlayerCallbackQueue.wait(timeout: .now() + 5.0)
+            }
+
+            let triggeredOnce = OSAllocatedUnfairLock(initialState: false)
+            player.onPCMChunkScheduled = { _ in
+                let shouldTrigger = triggeredOnce.withLock { seen -> Bool in
+                    if seen { return false }
+                    seen = true
+                    return true
+                }
+                guard shouldTrigger else { return }
+                player.handleEngineConfigurationChange()
+                // Wait deterministically until `player.callbackQueue` is paused AND `recoverAudioEngine()` has
+                // cancelled the token and enqueued `onPlaybackInterrupted` behind the paused callback.
+                _ = playerCallbackPaused.wait(timeout: .now() + 5.0)
+                player.flushControlQueue()
+            }
+
+            struct Observed: Sendable {
+                var cancelCount = 0
+                var finishCount = 0
+                var failCount = 0
+                var activeIDInsideCancel: [UUID?] = []
+                var activeGenInsideCancel: [UInt64?] = []
+            }
+            let observed = OSAllocatedUnfairLock(initialState: Observed())
+            let cancelExp = expectation(description: "Trigger 1 onSpeechCancelled fired while player.callbackQueue paused")
+
+            coordinator.onSpeechCancelled = { _ in
+                let activeID = coordinator.activeUtteranceID()
+                let activeGen = coordinator.activeGenerationID()
+                observed.withLock { state in
+                    state.cancelCount += 1
+                    state.activeIDInsideCancel.append(activeID)
+                    state.activeGenInsideCancel.append(activeGen)
+                }
+                cancelExp.fulfill()
+            }
+            coordinator.onSpeechFinished = { _, _ in observed.withLock { $0.finishCount += 1 } }
+            coordinator.onSpeechFailed = { _, _ in observed.withLock { $0.failCount += 1 } }
+
+            let uid = UUID()
+            coordinator.speak(text: "config change race after last chunk", seed: 101, utteranceID: uid)
+            wait(for: [cancelExp], timeout: 5.0)
+
+            // Verify inside-callback state before `onPlaybackInterrupted` even runs.
+            let preDrain = observed.withLock { $0 }
+            XCTAssertEqual(preDrain.cancelCount, 1)
+            XCTAssertEqual(preDrain.activeIDInsideCancel, [nil], "activeUtteranceID must already be nil inside onSpeechCancelled")
+            XCTAssertEqual(preDrain.activeGenInsideCancel, [nil], "activeGenerationID must already be nil inside onSpeechCancelled")
+
+            // Unblock `player.callbackQueue` so queued `onPlaybackInterrupted` executes and must no-op.
+            pausePlayerCallbackQueue.signal()
+            worker.inferenceQueue.sync {}
+            coordinator.flushCallbacks()
+
+            let postDrain = observed.withLock { $0 }
+            XCTAssertEqual(postDrain.cancelCount, 1, "Queued onPlaybackInterrupted must not double-emit cancellation")
+            XCTAssertEqual(postDrain.finishCount, 0)
+            XCTAssertEqual(postDrain.failCount, 0)
+            XCTAssertNil(coordinator.activeUtteranceID())
+            XCTAssertNil(coordinator.activeGenerationID())
+        }
+
+        // Trigger 2: Direct `coordinator.player.stop()` right after the final chunk is scheduled
+        // (cancels token without firing `onPlaybackInterrupted`).
+        do {
+            let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+                sampleRate: 32_000,
+                hopSamples: 640,
+                coreFrames: 8,
+                haloFrames: 12,
+                receptiveFieldFrames: 11
+            )
+            tempDirs.append(bundleURL)
+
+            let pipeline = try MockFamilyPipeline(
+                manifest: manifest,
+                bundleURL: bundleURL,
+                backend: MockBackend(targetSemanticTokens: 8, hopSamples: 640, receptiveFieldFrames: 11),
+                frontend: MockTextFrontend(phonesPerSegment: 6),
+                memoryManager: MemoryBudgetManager<MockBackend>(policy: manifest.memoryPolicy)
+            )
+            let worker = SerialSynthesisWorker(pipeline: pipeline)
+            let player = try AudioStreamPlayer(
+                manifest: manifest,
+                mode: .manualRender,
+                maxPendingChunks: 4,
+                sessionOwnership: .hostManaged
+            )
+            let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
+
+            let stoppedOnce = OSAllocatedUnfairLock(initialState: false)
+            player.onPCMChunkScheduled = { _ in
+                let shouldStop = stoppedOnce.withLock { seen -> Bool in
+                    if seen { return false }
+                    seen = true
+                    return true
+                }
+                if shouldStop {
+                    player.stop()
+                }
+            }
+
+            struct DirectStopObserved: Sendable {
+                var cancelCount = 0
+                var finishCount = 0
+                var failCount = 0
+                var activeIDInsideCancel: [UUID?] = []
+                var activeGenInsideCancel: [UInt64?] = []
+            }
+            let observed = OSAllocatedUnfairLock(initialState: DirectStopObserved())
+            let cancelExp = expectation(description: "Trigger 2 onSpeechCancelled fired after direct player.stop()")
+
+            coordinator.onSpeechCancelled = { _ in
+                let activeID = coordinator.activeUtteranceID()
+                let activeGen = coordinator.activeGenerationID()
+                observed.withLock { state in
+                    state.cancelCount += 1
+                    state.activeIDInsideCancel.append(activeID)
+                    state.activeGenInsideCancel.append(activeGen)
+                }
+                cancelExp.fulfill()
+            }
+            coordinator.onSpeechFinished = { _, _ in observed.withLock { $0.finishCount += 1 } }
+            coordinator.onSpeechFailed = { _, _ in observed.withLock { $0.failCount += 1 } }
+
+            let uid = UUID()
+            coordinator.speak(text: "direct player stop after last chunk", seed: 202, utteranceID: uid)
+            wait(for: [cancelExp], timeout: 5.0)
+            worker.inferenceQueue.sync {}
+            coordinator.flushCallbacks()
+
+            let finalState = observed.withLock { $0 }
+            XCTAssertEqual(finalState.cancelCount, 1)
+            XCTAssertEqual(finalState.finishCount, 0)
+            XCTAssertEqual(finalState.failCount, 0)
+            XCTAssertEqual(finalState.activeIDInsideCancel, [nil])
+            XCTAssertEqual(finalState.activeGenInsideCancel, [nil])
+            XCTAssertNil(coordinator.activeUtteranceID(), "activeUtteranceID must not remain stuck after direct player.stop()")
+            XCTAssertNil(coordinator.activeGenerationID())
+        }
+    }
 }

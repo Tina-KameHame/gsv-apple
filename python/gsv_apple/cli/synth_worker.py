@@ -126,6 +126,130 @@ def _load_voice_tensors(
     return tensors
 
 
+def _compute_candidate_distribution(
+    logits: np.ndarray,
+    history: Sequence[int],
+    *,
+    step_idx: int,
+    eos_token: int,
+    top_k: int,
+    top_p: float,
+    temperature: float,
+    repetition_penalty: float,
+    min_tokens: int,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    vec = np.asarray(logits, dtype=np.float64).reshape(-1)
+    if vec.size == 0:
+        raise ValueError("Empty logits vector")
+    if not bool(np.all(np.isfinite(vec))):
+        raise ValueError(f"Non-finite logits at decode step {step_idx}")
+
+    vocab = vec.size
+    suppress_eos = (step_idx < min_tokens) and (0 <= eos_token < vocab) and (vocab > 1)
+    effective_k = min(max(1, int(top_k)), vocab - (1 if suppress_eos else 0))
+    divisor = max(float(temperature), 1e-5)
+
+    if top_p < 1.0:
+        # Exact pinned upstream GPT-SoVITS (`AR/models/utils.py:147-189` + `t2s_model.py:900-916`)
+        # order matching Swift `SplitMix64Sampler`:
+        # min_tokens EOS mask -> once-per-unique repetition_penalty -> eos_argmax
+        # -> full-vocab unscaled Float32 softmax + cum_probs > top_p (keep rank 0, no right-shift)
+        # -> top_k truncation -> / temperature -> ascending-ID final softmax.
+        scores32 = vec.astype(np.float32, copy=True)
+        if suppress_eos:
+            scores32[eos_token] = -np.float32(np.finfo(np.float32).max)
+
+        if repetition_penalty > 1.0 and history:
+            rp32 = np.float32(repetition_penalty)
+            seen: set[int] = set()
+            for tok in history:
+                if 0 <= tok < vocab and tok not in seen and not (suppress_eos and tok == eos_token):
+                    seen.add(tok)
+                    s = scores32[tok]
+                    scores32[tok] = s * rp32 if s < 0.0 else s / rp32
+
+        eos_argmax = (not suppress_eos) and (int(np.argmax(scores32)) == eos_token)
+
+        active_indices = np.arange(vocab, dtype=np.int64)
+        if suppress_eos:
+            active_indices = active_indices[active_indices != eos_token]
+        active_scores = scores32[active_indices]
+
+        if active_indices.size <= 1:
+            return active_indices, np.ones(active_indices.size, dtype=np.float64), eos_argmax
+
+        # Sort descending by unscaled score, breaking ties by smaller token index.
+        sort_order = np.lexsort((active_indices, -active_scores))
+        sorted_indices = active_indices[sort_order]
+        sorted_scores = active_scores[sort_order]
+
+        shifted_full = sorted_scores - sorted_scores[0]
+        exp_full = np.exp(shifted_full, dtype=np.float32)
+        full_sum = np.sum(exp_full, dtype=np.float32)
+        if float(full_sum) > 0.0 and math.isfinite(float(full_sum)):
+            full_probs = exp_full / full_sum
+        else:
+            full_probs = np.full(sorted_indices.size, np.float32(1.0 / sorted_indices.size), dtype=np.float32)
+
+        cum_probs = np.cumsum(full_probs, dtype=np.float32)
+        exceed = np.flatnonzero(cum_probs[1:] > np.float32(top_p))
+        kept = (int(exceed[0]) + 1) if exceed.size > 0 else int(sorted_indices.size)
+        cand_count = min(kept, effective_k)
+
+        cand_indices = sorted_indices[:cand_count]
+        if cand_count <= 1:
+            return cand_indices, np.ones(cand_count, dtype=np.float64), eos_argmax
+
+        cand_scores = (sorted_scores[:cand_count] / np.float32(divisor)).astype(np.float32)
+        sort_by_id = np.argsort(cand_indices, kind="stable")
+        cand_indices = cand_indices[sort_by_id]
+        cand_scores = cand_scores[sort_by_id]
+
+        shifted = cand_scores - np.max(cand_scores)
+        exp_cand = np.exp(shifted, dtype=np.float32)
+        prob_sum = np.sum(exp_cand, dtype=np.float32)
+        if float(prob_sum) > 0.0 and math.isfinite(float(prob_sum)):
+            probs = (exp_cand / prob_sum).astype(np.float64)
+        else:
+            probs = np.full(cand_indices.size, 1.0 / float(cand_indices.size), dtype=np.float64)
+        return cand_indices, probs, eos_argmax
+
+    scores = vec.copy()
+    if suppress_eos:
+        scores[eos_token] = -1e30
+
+    if repetition_penalty > 1.0 and history:
+        seen = set()
+        for tok in history:
+            if 0 <= tok < vocab and tok not in seen and not (suppress_eos and tok == eos_token):
+                seen.add(tok)
+                s = scores[tok]
+                scores[tok] = s * repetition_penalty if s < 0.0 else s / repetition_penalty
+
+    eos_argmax = (not suppress_eos) and (int(np.argmax(scores)) == eos_token)
+    scores /= divisor
+
+    # Break ties in favor of smaller token index to match SplitMix64Sampler / torch.topk.
+    order = np.lexsort((np.arange(vocab, dtype=np.int64), -scores))
+    if suppress_eos:
+        order = order[order != eos_token]
+    cand_indices = order[:effective_k]
+    cand_scores = scores[cand_indices]
+
+    sort_by_id = np.argsort(cand_indices, kind="stable")
+    cand_indices = cand_indices[sort_by_id]
+    cand_scores = cand_scores[sort_by_id]
+
+    shifted = cand_scores - float(np.max(cand_scores))
+    probs = np.exp(shifted)
+    prob_sum = float(np.sum(probs))
+    if prob_sum > 0.0 and math.isfinite(prob_sum):
+        probs /= prob_sum
+    else:
+        probs = np.full(cand_indices.size, 1.0 / float(cand_indices.size), dtype=np.float64)
+    return cand_indices, probs, eos_argmax
+
+
 def _sample_next_token(
     logits: np.ndarray,
     history: Sequence[int],
@@ -139,60 +263,17 @@ def _sample_next_token(
     min_tokens: int,
     rng: np.random.Generator,
 ) -> tuple[int, bool]:
-    vec = np.asarray(logits, dtype=np.float64).reshape(-1)
-    if vec.size == 0:
-        raise ValueError("Empty logits vector")
-    if not bool(np.all(np.isfinite(vec))):
-        raise ValueError(f"Non-finite logits at decode step {step_idx}")
-
-    scores = vec.copy()
-    vocab = scores.size
-    suppress_eos = (step_idx < min_tokens) and (0 <= eos_token < vocab) and (vocab > 1)
-    if suppress_eos:
-        scores[eos_token] = -1e30
-
-    if repetition_penalty > 1.0 and history:
-        seen: set[int] = set()
-        for tok in history:
-            if 0 <= tok < vocab and tok not in seen and not (suppress_eos and tok == eos_token):
-                seen.add(tok)
-                s = scores[tok]
-                scores[tok] = s * repetition_penalty if s < 0.0 else s / repetition_penalty
-
-    eos_argmax = (not suppress_eos) and (int(np.argmax(scores)) == eos_token)
-    scores /= max(float(temperature), 1e-5)
-
-    effective_k = min(max(1, int(top_k)), vocab - (1 if suppress_eos else 0))
-    # Break ties in favor of smaller token index to match SplitMix64Sampler / torch.topk.
-    order = np.lexsort((np.arange(vocab, dtype=np.int64), -scores))
-    if suppress_eos:
-        order = order[order != eos_token]
-    cand_indices = order[:effective_k]
-    cand_scores = scores[cand_indices]
-
-    if top_p >= 1.0:
-        sort_by_id = np.argsort(cand_indices, kind="stable")
-        cand_indices = cand_indices[sort_by_id]
-        cand_scores = cand_scores[sort_by_id]
-
-    shifted = cand_scores - float(np.max(cand_scores))
-    probs = np.exp(shifted)
-    prob_sum = float(np.sum(probs))
-    if prob_sum > 0.0 and math.isfinite(prob_sum):
-        probs /= prob_sum
-    else:
-        probs = np.full(cand_indices.size, 1.0 / float(cand_indices.size), dtype=np.float64)
-
-    if top_p < 1.0 and cand_indices.size > 1:
-        desc = np.argsort(-probs, kind="stable")
-        cand_indices = cand_indices[desc]
-        probs = probs[desc]
-        cum = np.cumsum(probs)
-        cutoff = int(np.searchsorted(cum, top_p, side="left")) + 1
-        cutoff = max(1, min(cutoff, cand_indices.size))
-        cand_indices = cand_indices[:cutoff]
-        probs = probs[:cutoff]
-        probs /= float(np.sum(probs))
+    cand_indices, probs, eos_argmax = _compute_candidate_distribution(
+        logits,
+        history,
+        step_idx=step_idx,
+        eos_token=eos_token,
+        top_k=top_k,
+        top_p=top_p,
+        temperature=temperature,
+        repetition_penalty=repetition_penalty,
+        min_tokens=min_tokens,
+    )
 
     u = float(rng.random())
     cdf = np.cumsum(probs)

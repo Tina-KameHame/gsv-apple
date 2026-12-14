@@ -1400,6 +1400,191 @@ class CliABTests(unittest.TestCase):
                     tmp,
                 )
 
+    def test_synth_worker_top_p_upstream_golden_parity(self) -> None:
+        from gsv_apple.cli.synth_worker import _compute_candidate_distribution, _sample_next_token
+
+        logits_32 = [0.0] * 32
+        logits_32[2] = 2.6
+        logits_32[5] = 2.1
+        logits_32[9] = 1.7
+        logits_32[14] = 1.4
+        logits_32[19] = 1.1
+        logits_32[25] = 0.9
+        for i in range(32):
+            if logits_32[i] == 0.0:
+                logits_32[i] = -0.3 - 0.05 * i
+
+        exact_logits = [math.log(0.5), math.log(0.25), math.log(0.125), math.log(0.125)]
+        order_logits = [2.0, 1.0, 0.0, -1.0]
+        denom_logits = [2.0, 1.9] + [0.0] * 100
+        neg_logits = [-1.5, -2.0, -2.2, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -1.8]
+        logits_eos = list(logits_32)
+        logits_eos[31] = 10.0
+
+        golden_cases = [
+            (
+                "default_topP1_temp1_topK15",
+                logits_32,
+                [],
+                15,
+                31,
+                15,
+                1.0,
+                1.0,
+                1.0,
+                0,
+                False,
+                [
+                    (0, 0.0177413),
+                    (1, 0.0168761),
+                    (2, 0.3224331),
+                    (3, 0.0152701),
+                    (4, 0.0145254),
+                    (5, 0.1955656),
+                    (6, 0.0131431),
+                    (7, 0.0125021),
+                    (8, 0.0118924),
+                    (9, 0.1310915),
+                    (10, 0.0107607),
+                    (11, 0.0102358),
+                    (14, 0.0971150),
+                    (19, 0.0719446),
+                    (25, 0.0589032),
+                ],
+            ),
+            (
+                "order_topP_before_temp_highT",
+                order_logits,
+                [],
+                5,
+                3,
+                4,
+                0.70,
+                3.0,
+                1.0,
+                0,
+                False,
+                [(0, 1.0)],
+            ),
+            (
+                "full_vocab_softmax_denom_vs_topK",
+                denom_logits,
+                [],
+                15,
+                101,
+                2,
+                0.50,
+                1.0,
+                1.0,
+                0,
+                False,
+                [(0, 0.5249792), (1, 0.4750208)],
+            ),
+            (
+                "boundary_exact_eq_topP075",
+                exact_logits,
+                [],
+                5,
+                3,
+                4,
+                0.75,
+                1.0,
+                1.0,
+                0,
+                False,
+                [(0, 0.6666667), (1, 0.3333333)],
+            ),
+            (
+                "boundary_just_below_topP074",
+                exact_logits,
+                [],
+                5,
+                3,
+                4,
+                0.74,
+                1.0,
+                1.0,
+                0,
+                False,
+                [(0, 1.0)],
+            ),
+            (
+                "all_negative_rp135_topP08_temp07",
+                neg_logits,
+                [0, 9, 0, 1],
+                10,
+                9,
+                8,
+                0.8,
+                0.7,
+                1.35,
+                0,
+                False,
+                [(0, 0.3512666), (2, 0.2735667), (3, 0.1782120), (9, 0.1969548)],
+            ),
+            (
+                "minTokens_eos_masked_topP08_temp08",
+                logits_eos,
+                [2, 5, 2],
+                3,
+                31,
+                15,
+                0.8,
+                0.8,
+                1.35,
+                11,
+                False,
+                [
+                    (0, 0.0166978),
+                    (1, 0.0156862),
+                    (2, 0.2698014),
+                    (3, 0.0138430),
+                    (5, 0.1698173),
+                    (9, 0.2034212),
+                    (14, 0.1398092),
+                    (19, 0.0960894),
+                    (25, 0.0748345),
+                ],
+            ),
+        ]
+
+        for name, lvec, hist, step_idx, eos_tok, tk, tp, temp, rp, mt, exp_eos, exp_probs in golden_cases:
+            with self.subTest(case=name):
+                indices, probs, eos_argmax = _compute_candidate_distribution(
+                    np.asarray(lvec, dtype=np.float32),
+                    hist,
+                    step_idx=step_idx,
+                    eos_token=eos_tok,
+                    top_k=tk,
+                    top_p=tp,
+                    temperature=temp,
+                    repetition_penalty=rp,
+                    min_tokens=mt,
+                )
+                self.assertEqual(eos_argmax, exp_eos)
+                self.assertEqual(indices.tolist(), [idx for idx, _ in exp_probs])
+                for actual_p, (_, expected_p) in zip(probs.tolist(), exp_probs):
+                    self.assertAlmostEqual(actual_p, expected_p, delta=1e-5)
+
+                # Confirm _sample_next_token only draws from the surviving candidate set.
+                rng = np.random.default_rng(1234)
+                allowed_ids = {idx for idx, _ in exp_probs}
+                for _ in range(32):
+                    tok, finished = _sample_next_token(
+                        np.asarray(lvec, dtype=np.float32),
+                        hist,
+                        step_idx=step_idx,
+                        eos_token=eos_tok,
+                        top_k=tk,
+                        top_p=tp,
+                        temperature=temp,
+                        repetition_penalty=rp,
+                        min_tokens=mt,
+                        rng=rng,
+                    )
+                    self.assertIn(tok, allowed_ids)
+                    self.assertEqual(finished, exp_eos or (tok == eos_tok))
+
 
 if __name__ == "__main__":
     unittest.main()

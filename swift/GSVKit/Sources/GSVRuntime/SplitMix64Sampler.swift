@@ -357,6 +357,8 @@ public enum SplitMix64Sampler {
     /// - Zero Swift `Array`, `Set`, or `Dictionary` heap allocations when `scratch` is sized `>= logits.count`.
     /// - Uses `vDSP_maxvi` (argmax), `vDSP_vsdiv` (temperature scaling), `vDSP_vsadd` + `vvexpf` + `vDSP_sve`
     ///   (numerically stable softmax) from `Accelerate`.
+    /// - Matches pinned upstream `GPT-SoVITS/AR/models/utils.py` (`logits_to_probs`) for both `top_p = 1.0`
+    ///   and `top_p < 1.0` (`repetition_penalty -> top_p [full-vocab softmax, cum_probs > top_p, keep rank 0] -> temperature -> top_k -> softmax`).
     ///
     /// - Parameters:
     ///   - logits: Raw `Float` logits vector of length `V`.
@@ -376,6 +378,45 @@ public enum SplitMix64Sampler {
         scratch: ScratchBufferPool,
         rng: inout SplitMix64RNG
     ) throws -> (token: Int32, finished: Bool) {
+        let (activeCount, eosArgmax) = try computeCandidateDistribution(
+            logits: logits,
+            history: history,
+            iteration: iteration,
+            config: config,
+            scratch: scratch
+        )
+
+        guard let topKIndicesPtr = scratch.topKIndices.baseAddress,
+              let topKProbsPtr = scratch.topKProbs.baseAddress else {
+            throw GSVError.emptyLogits
+        }
+
+        // Draw one uniform variate in (0, 1) and scan the candidate CDF (ascending vocab ID order).
+        let (_, uVal) = rng.nextUnitOpenInterval()
+        var cdf: Double = 0.0
+        var chosenToken = topKIndicesPtr[activeCount - 1]
+        for pos in 0..<activeCount {
+            cdf += Double(topKProbsPtr[pos])
+            if cdf >= uVal {
+                chosenToken = topKIndicesPtr[pos]
+                break
+            }
+        }
+
+        let finished = eosArgmax || (Int(chosenToken) == config.eosTokenID)
+        return (chosenToken, finished)
+    }
+
+    /// Compute the filtered candidate probability distribution into `scratch.topKIndices[0..<activeCount]`
+    /// and `scratch.topKProbs[0..<activeCount]` in ascending vocabulary ID order with zero heap allocations.
+    @inlinable
+    internal static func computeCandidateDistribution(
+        logits: UnsafeBufferPointer<Float>,
+        history: UnsafeBufferPointer<Int32>,
+        iteration: Int,
+        config: SamplerConfig,
+        scratch: ScratchBufferPool
+    ) throws -> (activeCount: Int, eosArgmax: Bool) {
         let count = logits.count
         guard count > 0, let logitsBase = logits.baseAddress else {
             throw GSVError.emptyLogits
@@ -403,14 +444,15 @@ public enum SplitMix64Sampler {
             scoresPtr[idx] = value
         }
 
-        // Suppress EOS during early iterations (`iteration < minTokens`) by pinning its score
-        // to the minimum finite float so vDSP ops never encounter -inf.
+        // Suppress EOS during early iterations (`iteration < minTokens`) matching upstream
+        // `t2s_model.py:900-901` (`logits = logits[:, :-1]`).
         let suppressEOS = (iteration < config.minTokens) && (config.eosTokenID >= 0) && (config.eosTokenID < count) && (count > 1)
         if suppressEOS {
             scoresPtr[config.eosTokenID] = -Float.greatestFiniteMagnitude
         }
 
-        // Apply sign-aware repetition penalty once per unique token ID using generation stamps (zero Set allocations).
+        // Apply sign-aware repetition penalty once per unique token ID using generation stamps (zero Set allocations),
+        // matching upstream `AR/models/utils.py:159-167`.
         let penalty = config.repetitionPenalty
         if penalty > 1.0 && !history.isEmpty, let historyBase = history.baseAddress {
             let stamp = scratch.nextStamp()
@@ -426,21 +468,120 @@ public enum SplitMix64Sampler {
             }
         }
 
-        // `vDSP_maxvi` computes both the maximum scalar and its 0-based index in SIMD.
+        // `vDSP_maxvi` computes both the maximum scalar and its 0-based index in SIMD
+        // on post-repetition-penalty logits (matching upstream `t2s_model.py:913`).
         var rawMax: Float = 0
         var maxIdx: vDSP_Length = 0
         vDSP_maxvi(scoresPtr, 1, &rawMax, &maxIdx, vDSP_Length(count))
         let eosArgmax = (!suppressEOS) && (Int(maxIdx) == config.eosTokenID)
 
-        // Scale scores [V] in place by `1 / temperature` via `vDSP_vsdiv`.
+        let effectiveK = suppressEOS ? min(k, count - 1) : k
         var divisor = max(config.temperature, 1e-5)
+
+        if config.topP < 1.0 {
+            // Exact upstream `AR/models/utils.py:169-189` path:
+            // 1. Pack active vocabulary (excluding suppressed EOS) into preallocated vocab scratch buffers.
+            var activeVocab = 0
+            for idx in 0..<count {
+                if suppressEOS && idx == config.eosTokenID {
+                    continue
+                }
+                topKValuesPtr[activeVocab] = scoresPtr[idx]
+                topKIndicesPtr[activeVocab] = Int32(idx)
+                activeVocab += 1
+            }
+
+            if activeVocab <= 1 {
+                if activeVocab == 0 {
+                    topKIndicesPtr[0] = 0
+                }
+                topKProbsPtr[0] = 1.0
+                return (1, eosArgmax)
+            }
+
+            // 2. Sort full active vocabulary descending by unscaled logit (ties broken by smaller token ID)
+            //    using in-place heapsort (O(V log V) worst case, 0 heap allocations).
+            sortDescendingByValueAscendingIndex(
+                values: topKValuesPtr,
+                indices: topKIndicesPtr,
+                count: activeVocab
+            )
+
+            // 3. Full-vocabulary softmax over unscaled sorted logits (`utils.py:171`).
+            var negMaxFull = -topKValuesPtr[0]
+            vDSP_vsadd(topKValuesPtr, 1, &negMaxFull, topKProbsPtr, 1, vDSP_Length(activeVocab))
+            var vocabCountInt32 = Int32(activeVocab)
+            vvexpf(topKProbsPtr, topKProbsPtr, &vocabCountInt32)
+            var fullProbSum: Float = 0
+            vDSP_sve(topKProbsPtr, 1, &fullProbSum, vDSP_Length(activeVocab))
+            if fullProbSum > 0 && fullProbSum.isFinite {
+                vDSP_vsdiv(topKProbsPtr, 1, &fullProbSum, topKProbsPtr, 1, vDSP_Length(activeVocab))
+            } else {
+                let uniform = 1.0 / Float(activeVocab)
+                for pos in 0..<activeVocab {
+                    topKProbsPtr[pos] = uniform
+                }
+            }
+
+            // 4. Upstream nucleus cutoff (`utils.py:172-173`):
+            //    `sorted_indices_to_remove = cum_probs > top_p; sorted_indices_to_remove[:, 0] = False`
+            //    (no right-shift: rank 0 is always kept; first rank >= 1 whose cum_prob > top_p is dropped).
+            let topPThreshold = Float(config.topP)
+            var cumProb: Float = topKProbsPtr[0]
+            var kept = 1
+            for pos in 1..<activeVocab {
+                cumProb += topKProbsPtr[pos]
+                if cumProb > topPThreshold {
+                    break
+                }
+                kept += 1
+            }
+
+            // 5. Apply top_k truncation (`utils.py:183-186`) and temperature scaling (`utils.py:181`).
+            //    Because `divisor > 0` preserves descending order on finite logits, the surviving top-k
+            //    subset after `top_p -> / temperature -> top_k` is `0 ..< min(kept, effectiveK)`.
+            let candidateCount = min(kept, effectiveK)
+            if candidateCount <= 1 {
+                topKProbsPtr[0] = 1.0
+                return (1, eosArgmax)
+            }
+
+            vDSP_vsdiv(topKValuesPtr, 1, &divisor, topKValuesPtr, 1, vDSP_Length(candidateCount))
+            let maxMasked = topKValuesPtr[0]
+
+            // 6. Sort surviving candidates in ascending vocabulary ID order for deterministic CDF scan.
+            sortAscendingByIndex(
+                indices: topKIndicesPtr,
+                values: topKValuesPtr,
+                count: candidateCount
+            )
+
+            // 7. Final stable softmax over surviving candidates (`utils.py:188`).
+            var negMax = -maxMasked
+            vDSP_vsadd(topKValuesPtr, 1, &negMax, topKProbsPtr, 1, vDSP_Length(candidateCount))
+            var candCountInt32 = Int32(candidateCount)
+            vvexpf(topKProbsPtr, topKProbsPtr, &candCountInt32)
+            var probSum: Float = 0
+            vDSP_sve(topKProbsPtr, 1, &probSum, vDSP_Length(candidateCount))
+            if probSum > 0 && probSum.isFinite {
+                vDSP_vsdiv(topKProbsPtr, 1, &probSum, topKProbsPtr, 1, vDSP_Length(candidateCount))
+            } else {
+                let uniform = 1.0 / Float(candidateCount)
+                for pos in 0..<candidateCount {
+                    topKProbsPtr[pos] = uniform
+                }
+            }
+
+            return (candidateCount, eosArgmax)
+        }
+
+        // Fast path for `top_p >= 1.0`: scale scores [V] in place by `1 / temperature` via `vDSP_vsdiv`.
         vDSP_vsdiv(scoresPtr, 1, &divisor, scoresPtr, 1, vDSP_Length(count))
 
         // Maintain a fixed-capacity min-heap of `(value, tokenIndex)` pairs of size `effectiveK`.
         // Ties break in favor of smaller `tokenIndex` (matching `torch.topk`), so the root holds
         // the worst candidate (`smaller value`, or on tie `larger tokenIndex`).
         // Even on uniform/all-tied logits, `candidateCount` is strictly bounded to `effectiveK`.
-        let effectiveK = suppressEOS ? min(k, count - 1) : k
         var heapCount = 0
         for idx in 0..<count {
             if suppressEOS && idx == config.eosTokenID {
@@ -522,21 +663,13 @@ public enum SplitMix64Sampler {
             }
         }
 
-        // Sort the `<= k` candidates in ascending vocabulary ID order when not nucleus-sorting,
-        // preserving deterministic CDF scan order with O(k^2) work on k elements.
-        if config.topP >= 1.0 && candidateCount > 1 {
-            for i in 1..<candidateCount {
-                let id = topKIndicesPtr[i]
-                let val = topKValuesPtr[i]
-                var j = i - 1
-                while j >= 0 && topKIndicesPtr[j] > id {
-                    topKIndicesPtr[j + 1] = topKIndicesPtr[j]
-                    topKValuesPtr[j + 1] = topKValuesPtr[j]
-                    j -= 1
-                }
-                topKIndicesPtr[j + 1] = id
-                topKValuesPtr[j + 1] = val
-            }
+        // Sort the `<= k` candidates in ascending vocabulary ID order, preserving deterministic CDF scan order.
+        if candidateCount > 1 {
+            sortAscendingByIndex(
+                indices: topKIndicesPtr,
+                values: topKValuesPtr,
+                count: candidateCount
+            )
         }
 
         // Guard against pathological all-equal/degenerate edge cases.
@@ -566,53 +699,98 @@ public enum SplitMix64Sampler {
             }
         }
 
-        // Optional nucleus (top_p < 1.0) filtering in place without allocations.
-        var activeCount = candidateCount
-        if config.topP < 1.0 && candidateCount > 1 {
-            // Sort candidates in descending probability order via insertion sort (candidateCount <= ~k).
-            for i in 1..<candidateCount {
-                let p = topKProbsPtr[i]
-                let id = topKIndicesPtr[i]
-                var j = i - 1
-                while j >= 0 && topKProbsPtr[j] < p {
-                    topKProbsPtr[j + 1] = topKProbsPtr[j]
-                    topKIndicesPtr[j + 1] = topKIndicesPtr[j]
-                    j -= 1
-                }
-                topKProbsPtr[j + 1] = p
-                topKIndicesPtr[j + 1] = id
-            }
-            var cumProb: Double = 0.0
-            var kept = 0
-            for pos in 0..<candidateCount {
-                cumProb += Double(topKProbsPtr[pos])
-                kept += 1
-                if cumProb >= config.topP {
-                    break
-                }
-            }
-            activeCount = max(1, kept)
-            var keptSum: Float = 0
-            vDSP_sve(topKProbsPtr, 1, &keptSum, vDSP_Length(activeCount))
-            if keptSum > 0 {
-                vDSP_vsdiv(topKProbsPtr, 1, &keptSum, topKProbsPtr, 1, vDSP_Length(activeCount))
-            }
+        return (candidateCount, eosArgmax)
+    }
+
+    /// In-place zero-allocation descending heapsort over parallel `(values, indices)` buffers.
+    ///
+    /// Orders elements descending by `value`, breaking ties by ascending `index` (`O(n log n)` worst case).
+    @inlinable
+    internal static func sortDescendingByValueAscendingIndex(
+        values: UnsafeMutablePointer<Float>,
+        indices: UnsafeMutablePointer<Int32>,
+        count: Int
+    ) {
+        guard count > 1 else { return }
+
+        // Build a min-heap where the root holds the worst element (`smaller value`, or on tie `larger index`).
+        var start = (count >> 1) - 1
+        while start >= 0 {
+            siftDownWorst(values: values, indices: indices, start: start, count: count)
+            start -= 1
         }
 
-        // Draw one uniform variate in (0, 1) and scan the candidate CDF.
-        let (_, uVal) = rng.nextUnitOpenInterval()
-        var cdf: Double = 0.0
-        var chosenToken = topKIndicesPtr[activeCount - 1]
-        for pos in 0..<activeCount {
-            cdf += Double(topKProbsPtr[pos])
-            if cdf >= uVal {
-                chosenToken = topKIndicesPtr[pos]
+        // Repeatedly extract the worst element to the tail, leaving `0 ..< count` sorted best-to-worst.
+        var end = count - 1
+        while end > 0 {
+            let tmpVal = values[0]
+            let tmpIdx = indices[0]
+            values[0] = values[end]
+            indices[0] = indices[end]
+            values[end] = tmpVal
+            indices[end] = tmpIdx
+            siftDownWorst(values: values, indices: indices, start: 0, count: end)
+            end -= 1
+        }
+    }
+
+    @inlinable
+    internal static func siftDownWorst(
+        values: UnsafeMutablePointer<Float>,
+        indices: UnsafeMutablePointer<Int32>,
+        start: Int,
+        count: Int
+    ) {
+        var parent = start
+        while true {
+            let left = (parent << 1) + 1
+            if left >= count { break }
+            let right = left + 1
+            var worst = left
+            if right < count {
+                let lVal = values[left]
+                let lIdx = indices[left]
+                let rVal = values[right]
+                let rIdx = indices[right]
+                if rVal < lVal || (rVal == lVal && rIdx > lIdx) {
+                    worst = right
+                }
+            }
+            let pVal = values[parent]
+            let pIdx = indices[parent]
+            let wVal = values[worst]
+            let wIdx = indices[worst]
+            if wVal < pVal || (wVal == pVal && wIdx > pIdx) {
+                values[parent] = wVal
+                indices[parent] = wIdx
+                values[worst] = pVal
+                indices[worst] = pIdx
+                parent = worst
+            } else {
                 break
             }
         }
+    }
 
-        let finished = eosArgmax || (Int(chosenToken) == config.eosTokenID)
-        return (chosenToken, finished)
+    @inlinable
+    internal static func sortAscendingByIndex(
+        indices: UnsafeMutablePointer<Int32>,
+        values: UnsafeMutablePointer<Float>,
+        count: Int
+    ) {
+        guard count > 1 else { return }
+        for i in 1..<count {
+            let id = indices[i]
+            let val = values[i]
+            var j = i - 1
+            while j >= 0 && indices[j] > id {
+                indices[j + 1] = indices[j]
+                values[j + 1] = values[j]
+                j -= 1
+            }
+            indices[j + 1] = id
+            values[j + 1] = val
+        }
     }
 
     /// Convenience array wrapper forwarding to the zero-allocation buffer implementation.

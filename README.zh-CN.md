@@ -5,7 +5,7 @@
 把你自己训练的 **GPT-SoVITS** 声音移植到 **Apple 芯片（Mac / iPhone）上离线运行**的开源工具链和 Swift 6 运行时 SDK（`GSVKit`）。设计目标是**极致的执行效率**：低首包延迟、低内存、在 iPhone 内存压力下不被系统杀掉。
 
 > [!NOTE]
-> 当前状态（`v0.1.1`）：**M0 合同、M1 导出工厂（`gsv-vits` + `coreml`）、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI（含盲听 A/B 实验框架）及 iPhone `GSVDemoApp` 已落地**。`gsv-apple` 支持单/多音色导出、OpenJTalk 词典校验与自动打包、双进程数值质检、无重编译二次封装以及可复现盲听 A/B；根目录 `Package.swift` 支持 SwiftPM 一键集成并自动拉取经 SHA-256 校验的 `OpenJTalk.xcframework`；Studio 本地 WebUI 与 M4（`coreai` / `gsv-cfm`）持续推进中。
+> 当前状态（`v0.1.2`）：**M0 合同、M1 导出工厂（`gsv-vits` + `coreml`）、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI（含盲听 A/B 实验框架）及 iPhone `GSVDemoApp` 已落地**。`gsv-apple` 支持单/多音色导出、OpenJTalk 词典校验与自动打包、双进程数值质检、无重编译二次封装以及可复现盲听 A/B；根目录 `Package.swift` 支持 SwiftPM 一键集成并自动拉取经 SHA-256 校验的 `OpenJTalk.xcframework`；Studio 本地 WebUI 与 M4（`coreai` / `gsv-cfm`）持续推进中。
 
 ## 组成
 
@@ -29,7 +29,7 @@
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Tina-KameHame/gsv-apple.git", from: "0.1.1")
+    .package(url: "https://github.com/Tina-KameHame/gsv-apple.git", from: "0.1.2")
 ]
 ```
 
@@ -139,10 +139,9 @@ gsv-apple ab decide \
 2. 在 Xcode 的 **Signing & Capabilities** 中选择你的个人开发团队（必要时调整 Bundle Identifier），真机运行。
 3. 将导出的 `.gsvbundle`（已自动包含 `frontend/open_jtalk_dic_utf_8-1.11/`）通过 AirDrop 或「文件」放入 **我的 iPhone → GSV Demo** 目录即可离线试听。详细步骤与可选本地源码覆盖方式见 [examples/GSVDemoApp/README.md](examples/GSVDemoApp/README.md)。
 
-## 已知问题（Known Issues, v0.1.x）
+## 已知问题（Known Issues, v0.1.2）
 
-- 单段长文本中出现句中终结标点（如 `。`）时，上游默认 `repetition_penalty` 可能导致偶发提前结束；`top_p < 1.0` 的采样顺序尚未与上游对齐。
-- `StreamingSynthesizerCoordinator` 回调未区分同一 `utteranceID` 的不同代次，`.drainingTail` 期间引擎恢复不通知取消。详情与发版后计划见 [docs/architecture.md](docs/architecture.md) 第 11 节第 9–10 条。
+- 单段长文本中出现句中终结标点（如 `。`）时，上游默认 `repetition_penalty` 可能导致偶发提前结束。实测基准与候选缓解方案见 [docs/architecture.md](docs/architecture.md) 第 11 节第 9 条及 [Issue #1](https://github.com/Tina-KameHame/gsv-apple/issues/1)。
 
 ## 先读这两份
 

@@ -5,7 +5,7 @@ English | [简体中文](README.zh-CN.md)
 An open-source toolchain and Swift 6 runtime SDK (`GSVKit`) for porting user-trained **GPT-SoVITS** voices to run **offline on Apple Silicon (Mac / iPhone)**. Built around **execution efficiency first**: low time-to-first-audio (TTFA), tight physical memory footprint, and Jetsam survival under iOS memory pressure.
 
 > [!NOTE]
-> Current status (`v0.1.1`): **M0 contract, M1 export factory (`gsv-vits` + `coreml`), M2 runtime base, M3 end-to-end Swift pipeline, `gsv-apple` CLI (including reproducible blind A/B testing), and the iPhone `GSVDemoApp` are landed**. `gsv-apple` supports single- and multi-voice export, SHA-256 verified OpenJTalk dictionary bundling, dual-process numeric verification, recompile-free repackaging, and blind A/B review. Root `Package.swift` supports one-click SwiftPM installation with automatic SHA-256 verified `OpenJTalk.xcframework` downloads from GitHub Releases; local Studio WebUI and M4 (`coreai` / `gsv-cfm`) are in progress.
+> Current status (`v0.1.2`): **M0 contract, M1 export factory (`gsv-vits` + `coreml`), M2 runtime base, M3 end-to-end Swift pipeline, `gsv-apple` CLI (including reproducible blind A/B testing), and the iPhone `GSVDemoApp` are landed**. `gsv-apple` supports single- and multi-voice export, SHA-256 verified OpenJTalk dictionary bundling, dual-process numeric verification, recompile-free repackaging, and blind A/B review. Root `Package.swift` supports one-click SwiftPM installation with automatic SHA-256 verified `OpenJTalk.xcframework` downloads from GitHub Releases; local Studio WebUI and M4 (`coreai` / `gsv-cfm`) are in progress.
 
 ## Architecture Overview
 
@@ -29,7 +29,7 @@ Add `gsv-apple` to your `Package.swift` (iOS 18+ / macOS 15+, Swift 6.0+):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Tina-KameHame/gsv-apple.git", from: "0.1.1")
+    .package(url: "https://github.com/Tina-KameHame/gsv-apple.git", from: "0.1.2")
 ]
 ```
 
@@ -139,10 +139,9 @@ gsv-apple ab decide \
 2. Select your Apple ID / Personal Team under **Signing & Capabilities** (adjusting the Bundle Identifier if needed), then build and run on a physical iPhone (iOS 18.0+).
 3. AirDrop or copy your exported `.gsvbundle` (which already includes `frontend/open_jtalk_dic_utf_8-1.11/`) into **Files → On My iPhone → GSV Demo** to test offline synthesis. See [examples/GSVDemoApp/README.md](examples/GSVDemoApp/README.md) for full instructions and optional local source-build overrides.
 
-## Known Issues (v0.1.x)
+## Known Issues (v0.1.2)
 
-- In single-segment long text containing mid-utterance sentence-final punctuation (such as `。`), the upstream default `repetition_penalty` can occasionally trigger premature EOS; `top_p < 1.0` sampling order is not yet aligned with upstream.
-- `StreamingSynthesizerCoordinator` callbacks do not distinguish generations of the same `utteranceID`, and engine recovery during `.drainingTail` does not signal cancellation. See [docs/architecture.md](docs/architecture.md) §11.9–§11.10 for details and post-release plans.
+- In single-segment long text containing mid-utterance sentence-final punctuation (such as `。`), the upstream default `repetition_penalty` can occasionally trigger premature EOS. See [docs/architecture.md](docs/architecture.md) §11.9 and [Issue #1](https://github.com/Tina-KameHame/gsv-apple/issues/1) for empirical benchmark results and candidate mitigations.
 
 ## Documentation
 

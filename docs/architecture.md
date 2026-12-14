@@ -1,6 +1,6 @@
 # gsv-apple 架构蓝图：让 GPT-SoVITS 声音在 Apple 芯片上跑到极致
 
-日期：2026-11-30 · 状态：**v0.1.1 已发布（M0 合同、M1 导出工厂、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI + 盲听 A/B 及 iPhone `GSVDemoApp` 已落地）**（含 [ADR-0001](adr/0001-gsvaudio-host-session-and-pcm-stream.md) 与 [ADR-0002](adr/0002-gsvruntime-memory-lifecycle-singleflight-and-truncation.md)；Studio 本地 WebUI 与 M4 `coreai`/`gsv-cfm` 持续推进中）· 规则手册：[AGENTS.md](../AGENTS.md) · 项目简介：[README.md](../README.md)
+日期：2026-12-14 · 状态：**v0.1.2 已发布（M0 合同、M1 导出工厂、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI + 盲听 A/B 及 iPhone `GSVDemoApp` 已落地）**（含 [ADR-0001](adr/0001-gsvaudio-host-session-and-pcm-stream.md)、[ADR-0002](adr/0002-gsvruntime-memory-lifecycle-singleflight-and-truncation.md) 与 [ADR-0003](adr/0003-audio-lifecycle-and-sampler-top-p-parity.md)；Studio 本地 WebUI 与 M4 `coreai`/`gsv-cfm` 持续推进中）· 规则手册：[AGENTS.md](../AGENTS.md) · 项目简介：[README.md](../README.md)
 
 > [!IMPORTANT]
 > **设计立场：执行效率第一。** 所有架构决定都以 Apple 芯片上的**延迟、内存和能耗**为唯一裁判。我们不为了"代码更好懂"而牺牲运行效率；先把它做到最快、最省，再用这份文档把原理讲清楚。
@@ -523,12 +523,13 @@ gsv-apple/
 9. **上游采样器在句中终结标点处的早停 EOS（`v0.1.0` 已知问题，发版后以 GitHub Issue 跟进）**：
    - **现象与样本边界**：在单套微调模型的一个音色、独立问候句首文本（如 `"こんにちは。..."`）上，以单段 `cut0` 模式、上游默认 `repetition_penalty = 1.35` 跑 100 个种子，观测到约 `8%`（`8/100`，95% CI 约 `3.5%–15%`）的偶发提前截断；同一模型的其他音色与文本用例为 `0/30`。具体比例取决于权重、参考提示与文本结构。暴露面部分来自参考配置的 `cut0`：上游 `api_v2` 默认 `cut5` 会把这类句子切开，而 `TTS.py` 默认 `cut1` 在 2–4 句内保留同样的暴露。隔离 PyTorch FP32 交叉验证使用的是移植后的 `SplitMix64Sampler`，它证明的是后端一致（非 Core ML 漂移），不代表上游原生推理栈上的发生率。
    - **机制**：`repetition_penalty` 把历史中已出现 token 的正 logit 除以 `1.35`，即下调约 `25.9%`。句中停顿处高置信的停顿/静音 token 因此下降约 `5.5–6.7`，而从未出现的 `EOS` 不受影响，其原始排名从 `7–17` 被推到 `1–4`。此外，当 `z_eos / z_pause > 0.741` 时，`EOS` 直接成为惩罚后 logit 的最大值，确定性的 `eosArgmax` 停止分支会立即终止生成，而不只是采样偶然。正常句尾同样部分依赖 `rp = 1.35` 收尾：真实句尾步上原始 `EOS` 只有 `28%–47%` 的情况是原始第 1。
-   - **采样器对齐范围**：`v0.1.0` 仅在默认 `top_p = 1.0, temperature = 1.0` 下与上游采样器严格等价。`top_p < 1.0` 时，本实现的核截断在过滤顺序、越过阈值的 token 是否保留、softmax 分母上都与上游 `AR/models/utils.py` 不同。实测 `temperature = 0.8, top_p = 0.8` 在句末点号偏后的用例（`LateDot`）上，两种顺序都会诱发多秒静音循环（Swift 顺序 `15/25`、上游顺序 `25/25`）；关闭惩罚（`rp = 1.0`）则会削弱句尾收尾控制。因此**不要**用降低 `temperature` / `top_p` 或关闭 `repetition_penalty` 来规避。
-   - **发版后候选缓解（均待多音色回归与耳朵尺子确认，不作承诺）**：
-     - (a) 长度合理性门控 `C'`：`EOS` 出现在 `max(11, floor(0.6 × 音素数))` 个 code 之前时，屏蔽该步 `EOS` 并重新采样（不重跑整段，KV 缓存不变）；或基于原始 logit 的 `EOS` 否决 `B'`（原始排名或概率不达标时屏蔽并重采样，阈值需先在真实句尾测量）。
-     - (b) 引号感知的按句末标点分句：需配合上游一致的短句合并规则（合并过短片段会重新带回句中 `。`）、`interSegmentSilenceSeconds`（当前 `0.0`，上游 `0.3s`）与跨句韵律重置的权衡，并在 iPhone 上实测短首段（约 `0.8s` 音频）是否引发段间断粮。
-     - (c) 以 `raw_argmax != EOS` 为护栏的可选 `EOS` 缩放：无护栏版本（`M3g`）把正 `EOS` 也除以 `rp`，会让历史中未出现的 token 相对 `EOS` 获得 `1.35×` 优势，已测到尾静音上界扩大；护栏版仅在原始模型未把 `EOS` 判为最大时缩放，只作为可选策略。
-10. **`GSVAudio` 迟到回调与引擎恢复（`v0.1.0` 已知问题，发版后以 GitHub Issue 跟进）**：`StreamingSynthesizerCoordinator` 的 `onPlaybackCompleted` / `onStarvationChanged` 回调目前只按 `utteranceID` 匹配、不携带 `generationID`；若调用方在快速 `A -> B -> A` 抢占中复用完全相同的 `UUID`，上一代的迟到回调可能被当成当前一代处理（每次请求使用新 `UUID` 可避开）。另外，`AudioStreamPlayer.recoverAudioEngine()` 若发生在 `.drainingTail` 阶段，会静默清空状态而不通知取消，等待完成回调的调用方可能收不到终止信号。
+   - **采样器对齐范围（`v0.1.2` 已对齐 `top_p < 1.0`）**：`v0.1.2`（[ADR-0003](adr/0003-audio-lifecycle-and-sampler-top-p-parity.md)）已将 Swift `SplitMix64Sampler.swift` 与 Python CLI `synth_worker.py` 的 `top_p < 1.0` 采样顺序（`repetition_penalty -> 全词表 softmax + cum_probs > top_p（rank 0 必留、不右移） -> / temperature -> top_k -> 最终 softmax`）全部对齐至固定上游 `GPT-SoVITS@b4570b87` `AR/models/utils.py:147-189`，同时保持零分配每步与默认 `top_p = 1.0` 快速路径不变。需注意：在句末点号偏后的用例（`LateDot`）上，`temperature = 0.8, top_p = 0.8` 无论对齐前后都会诱发多秒静音循环（旧 Swift 顺序 `15/25`、上游顺序 `25/25`），关闭惩罚（`rp = 1.0`）则会削弱句尾收尾控制，因此仍**不要**用降低 `temperature` / `top_p` 或关闭 `repetition_penalty` 来规避早停 EOS。
+   - **候选缓解离线实测归档（10 策略 × 250 条真实 `v2pp-balanced` 样本，待耳朵尺子与多音色回归决策，暂缓合入；详见 Issue #1）**：
+     - 基线诊断复现 `T1_normal` `8/100` 早停（`step / phone_count = 0.346..0.500`），与全套 6 组用例（`T1_normal` / `ShortGreet` / `ShortAck` / `LateDot` / `T1_angry` / `T1_question`）全部 242 条正常结尾（`step / phone_count >= 1.300`，最短为 10 音素短句 `ShortAck`）之间存在 **2.6× 明显断层**；同时 **69.0%** 的正常结尾满足 `raw_eos_rank > 1`。
+     - **`C'_0.60`**（`effectiveMinTokens = max(minTokens, floor(0.60 * targetPhoneCount))`）与 **`Hybrid_0.60_rank3`** 均取得 **`0/100` 早停、`0` 循环、`0.00` 正常结尾误拦截**，并在 `ShortGreet` / `ShortAck` / `LateDot` / `T1_angry` / `T1_question` 上全部 `30/30` 逐位一致零尾静音漂移（`T1_normal` 正常种子 `Δmean = +0.03` token）。
+     - 全局规则 **`M3g_guarded` / `M3g_unguarded`** 以及全局 **`B'_rank` / `B'_gap`** 均因 69% 正常结尾非原始第 1 而明显拉长短句尾静音（如 `M3g_guarded` 使 `ShortGreet` 最大长度 `23 -> 39`、`ShortAck` 中位数 `15 -> 20` / 最大 `21 -> 31`，单句误拦截 `1.50–1.57` 次；`B'_gap_5.0` 仍漏过 `1/100` 早停）。
+     - `v0.1.2` 暂不合入早停缓解逻辑，`C'_0.60`（以及必要时的引号感知分句）保留在 Issue #1 中待人工试听与多音色验证后决策。
+10. **`GSVAudio` 迟到回调与引擎恢复（已在 `v0.1.2` 修复，见 [ADR-0003](adr/0003-audio-lifecycle-and-sampler-top-p-parity.md) 与 Issue #2）**：`AudioStreamPlayer` 新增携带代次的 `onPlaybackCompletedWithGeneration` / `onStarvationChangedWithGeneration` 及引擎恢复中断钩子 `onPlaybackInterrupted`（兼容原有回调签名），正常播完即清空 `activeUtteranceID` 避免空闲恢复误触发，`recoverAudioEngine()` 在释放锁与取消旧 token 后通知中断（覆盖活跃流式与 `.drainingTail` 阶段）；`StreamingSynthesizerCoordinator` 改为按 `(utteranceID, playerGenerationID)` 校验所有回调与 `currentClockAnchor()`，引入单调 `highestPlayerGenerationID` 线性化并发 `speak`/`stop`，并通过 `TerminalEventGate` 与 `completion(.success)` 取消态清理保证每条话语最多触发一次终止回调且回调前即清空活跃状态。
 
 ## 12. 独立交付、开发路线与本地调优工作台（2026-11-20 追加）
 

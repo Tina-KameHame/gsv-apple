@@ -61,14 +61,7 @@
 
 ## 3. 不可动的基线 vs 可插拔插件与配置项
 
-### 3.1 比喻：承重墙、插座、家具、装修方案
-
-- **承重墙（不可动的基线）**：对"模型长什么样"一无所知，只认合同和接口。
-- **插座（协议）**：`InferenceBackend`、`ModelFamilyPipeline`、`TextFrontend`。
-- **家具（插件）**：只要插头符合插座规格，就可以随时更换。
-- **装修方案（配置项）**：不写代码，改一份 YAML 就能调整，例如分桶、精度、内存策略。
-
-### 3.2 边界总表
+### 3.1 边界总表
 
 | 类别 | 内容 | 强制手段 |
 | --- | --- | --- |
@@ -81,7 +74,7 @@
 | **插件轴 ③** `LanguageFrontend` | `ja-openjtalk`（未来增加其他语言） | 同上 |
 | **配置轴 ④** `ExportPolicy` | 分桶、滑窗、精度、计算单元、CFM 步数、内存策略 | 纯数据：[policies/presets/](../policies/presets/) 下的 YAML，导出时解析成最终值写进装箱单 |
 
-### 3.3 永远不许写死在基线里的东西
+### 3.2 永远不许写死在基线里的东西
 
 采样率（`24 kHz` / `32 kHz` / `48 kHz`）、hop、分桶表、滑窗宽度与缓冲边、KV 容量、精度、计算单元、模型文件名与函数名、条件张量名、音素表、声音提示名。这些全部来自装箱单或策略文件；声音提示名是自由字符串，不是 Swift `enum`。
 
@@ -105,48 +98,7 @@
 > [!WARNING]
 > 表里的数字只是**帮助理解的典型值**。代码一律从权重 config 读出并写进装箱单，**不为任何未经实测的版本预埋常量**。
 
-**基线协议（示意）**：
-
-```swift
-// GSVRuntime -- illustrative sketch, not final code.
-public protocol InferenceBackend: Sendable {
-    associatedtype Tensor: TensorHandle          // backend-owned storage (MLMultiArray / NDArray)
-    associatedtype Function: CompiledFunction where Function.Tensor == Tensor
-    static var capabilities: BackendCapabilities { get }   // stateful KV, multifunction, output backings...
-    func loadFunction(_ artifact: ArtifactRef, name: String, units: ComputeUnits) async throws -> Function
-}
-
-public protocol ModelFamilyPipeline: Sendable {
-    associatedtype Backend: InferenceBackend
-    func synthesizeSegment(_ segment: borrowing FrontendSegment,
-                           voice: borrowing VoicePrompt<Backend.Tensor>,
-                           context: inout SynthesisContext<Backend>,   // scratch pools, caches, token
-                           emit: (borrowing AudioChunk) throws -> Void) throws
-}
-```
-
-**`gsv-vits` 流水线（示意）**：
-
-```swift
-public struct VITSPipeline<Backend: InferenceBackend>: ModelFamilyPipeline {
-    @inlinable
-    public func synthesizeSegment(_ segment: borrowing FrontendSegment,
-                                  voice: borrowing VoicePrompt<Backend.Tensor>,
-                                  context: inout SynthesisContext<Backend>,
-                                  emit: (borrowing AudioChunk) throws -> Void) throws {
-        // 1. GPT: prefill once, then one stateful step per token into a reused scratch buffer.
-        let codes = try semantic.decode(segment.phoneIDs, voice, &context)
-        // 2. Bucket key is family semantics: max(semantic codes, phonemes).
-        let bucket = try config.acoustic.buckets.select(max(codes.count, segment.phoneIDs.count))
-        // 3. prior + flow over the whole segment inside one static bucket.
-        let latent = try acoustic.run(codes, segment.phoneIDs, voice, bucket, &context)
-        // 4. Fixed W-frame masked vocoder windows, emitted as soon as each is ready.
-        try vocoder.stream(latent, window: config.vocoder.window, &context, emit: emit)
-    }
-}
-```
-
-**`gsv-cfm` 流水线（示意）**：
+已落地的基线泛型协议（`InferenceBackend`、`ModelFamilyPipeline`）与 `gsv-vits` 显式流水线（`VITSPipeline<Backend>`：GPT `prefill/step` → 按 `max(codes, phones)` 选桶执行 `prior + flow` → 固定 `W` 帧掩码滑窗声码器逐块 `emit`）直接参见 `swift/GSVKit/Sources/GSVRuntime/` 与 `GSVFamilyVITS/`。尚未落地的 M4 **`gsv-cfm` 流水线结构示意**如下：
 
 ```swift
 public struct CFMPipeline<Backend: InferenceBackend>: ModelFamilyPipeline {
@@ -271,77 +223,32 @@ iOS 没有交换分区，内存一紧张，系统（Jetsam）会直接杀掉进�
 ```text
 MyVoice.gsvbundle/                 # always lives OUTSIDE the git repository
 ├── bundle_manifest.json
-├── models/
-│   ├── semantic.mlmodelc          # or .aimodel / .aimodelc
-│   ├── acoustic.mlmodelc          # gsv-vits: prior + flow (multifunction buckets)
-│   └── vocoder.mlmodelc
-├── voices/
-│   ├── default.bin                # VoicePrompt: several tensors at declared offsets
-│   └── soft.bin
+├── models/                        # semantic / acoustic / vocoder (.mlmodelc or .aimodel*)
+├── voices/                        # <voice>.bin (VoicePrompt tensors at declared offsets)
+├── frontend/                      # optional SHA-256 verified OpenJTalk dictionary + user.dict
 └── quality/
     └── numeric.json
 ```
 
-### 6.2 `gsv-vits` 示例（Core ML，32 kHz）
+### 6.2 `gsv-vits` 装箱单顶层结构（完整字段以 Schema 为准）
+
+完整结构与字段约束见唯一真相源 [voicebundle-1.schema.json](../schemas/voicebundle-1.schema.json)，`gsv-vits`（`coreml`）顶层骨架如下：
 
 ```json
 {
   "schema": "gsv-voicebundle/1.0",
   "requires_runtime": "0.1",
-  "bundle_id": "example-voice",
   "family": { "id": "gsv-vits", "variant": "v2ProPlus", "config_version": 1 },
   "audio": { "sample_rate": 32000, "channels": 1, "sample_format": "float32" },
   "frontend": { "id": "ja-openjtalk", "symbol_set": "gsv-symbols-v2" },
-  "backend": { "id": "coreml", "min_os": { "iOS": "18.0", "macOS": "15.0" },
-               "required_capabilities": ["stateful_kv", "multifunction"] },
-  "artifacts": {
-    "semantic": { "path": "models/semantic.mlmodelc", "format": "mlmodelc", "sha256": "<64 hex>", "bytes": 0,
-                  "precision": "fp16", "compute_units": "cpu_and_gpu",
-                  "functions": ["prefill_256", "prefill_384", "prefill_512", "prefill_640", "step"],
-                  "state": { "kv_capacity": 1024, "dtype": "fp16", "bytes": 0 } },
-    "acoustic": { "path": "models/acoustic.mlmodelc", "format": "mlmodelc", "sha256": "<64 hex>", "bytes": 0,
-                  "precision": "fp16", "compute_units": "cpu_and_gpu" },
-    "vocoder":  { "path": "models/vocoder.mlmodelc", "format": "mlmodelc", "sha256": "<64 hex>", "bytes": 0,
-                  "precision": "fp16", "compute_units": "all" }
-  },
-  "pipeline": {
-    "semantic": { "artifact": "semantic", "prefill_buckets": [256, 384, 512, 640],
-                  "functions": { "prefill": "prefill_{B}", "step": "step" },
-                  "eos_token": 1024, "max_new_tokens": 1000,
-                  "sampler_defaults": { "top_k": 15, "top_p": 1.0, "temperature": 1.0 } },
-    "acoustic": { "artifact": "acoustic", "buckets": [96, 128, 192, 256, 384, 512],
-                  "functions": { "prior": "prior_{B}", "flow": "flow_{B}" },
-                  "bucket_key": "max_codes_phones", "latent_frames_per_code": 2 },
-    "vocoder":  { "artifact": "vocoder", "input": "latent", "hop_samples": 640, "receptive_field_frames": 11,
-                  "window": { "frames": 160, "core": 128, "halo": 16 } }
-  },
-  "voices": {
-    "default_voice": "default",
-    "tensor_schema": { "prompt_phone_ids": "int32[P]", "prompt_codes": "int32[1,T]",
-                       "ge": "float32[1,1024,1]", "ge_text": "float32[1,512,1]" },
-    "prompts": { "default": { "path": "voices/default.bin", "sha256": "<64 hex>", "bytes": 0,
-                              "tensors": { "ge": { "dtype": "float32", "shape": [1, 1024, 1],
-                                                   "offset": 0, "byte_length": 4096 } } } }
-  },
-  "memory_policy": {
-    "max_resident_buckets": 2,
-    "prewarm": { "enabled": true, "strategy": "predicted_bucket", "min_available_mb": 400 },
-    "kv_state": { "retain_between_utterances": true },
-    "pressure_response": { "warning": ["cancel_prewarm", "evict_idle_buckets", "shrink_scratch"],
-                           "critical": ["cancel_prewarm", "evict_idle_buckets", "shrink_scratch", "release_kv_state"] }
-  },
-  "resolved_policy": { "policy_version": 1, "profile": "balanced_dialogue", "policy_sha256": "<64 hex>",
-                       "buckets": { "strategy": "fixed" },
-                       "vocoder_window": { "core_frames": 128, "halo_frames": 16, "safety_margin_frames": 5 },
-                       "precision": { "semantic": "fp16", "acoustic": "fp16", "vocoder": "fp16" },
-                       "compute_units": { "semantic": "cpu_and_gpu", "acoustic": "cpu_and_gpu", "vocoder": "all" } },
-  "quality_gate": { "numeric": { "status": "pass" }, "ear_review": "pending" },
-  "provenance": { "tool_version": "gsv-apple 0.1.0", "created_at": "2026-11-18T00:00:00Z",
-                  "source_sha256": { "gpt": "<64 hex>", "sovits": "<64 hex>" } }
+  "backend": { "id": "coreml", "required_capabilities": ["stateful_kv", "multifunction"] },
+  "artifacts": { "semantic": { "...": "prefill_{B} + step + kv state" }, "acoustic": { "...": "prior_{B} + flow_{B}" }, "vocoder": { "...": "masked window" } },
+  "pipeline": { "semantic": { "...": "buckets & sampler_defaults" }, "acoustic": { "bucket_key": "max_codes_phones" }, "vocoder": { "window": { "frames": 162, "core": 128, "halo": 17 } } },
+  "voices": { "default_voice": "normal", "prompts": { "normal": { "path": "voices/normal.bin" } } },
+  "memory_policy": { "max_resident_buckets": 2, "prewarm": { "enabled": true, "min_available_mb": 400 } },
+  "quality_gate": { "numeric": { "status": "pass" }, "ear_review": "pending" }
 }
 ```
-
-（示例里的 `<64 hex>` 和 `bytes: 0` 是占位符；为了篇幅，`default.bin` 只列出了一个张量。）
 
 ### 6.3 `gsv-cfm` 示例（Core AI，48 kHz，只列不同部分，数值仅示意）
 
@@ -426,7 +333,7 @@ StreamingSynthesizerCoordinator ──► AudioStreamPlayer
 | 层 | 机制 | 防的是什么 |
 | --- | --- | --- |
 | L1 | [`.gitignore`](../.gitignore) 扩展名 + 目录黑名单 | 手滑 `git add .` |
-| L2 | pre-commit 钩子 `tools/guard/scan.py`（计划中，只用标准库）：按**文件魔数**识别 zip + `data.pkl`、pickle、safetensors 头、RIFF/WAVE、`model.mil`、`coremldata.bin`、protobuf；二进制大小上限 + sha256 白名单；用 `/Users/<name>/` 这类**带用户名段**的模式扫描主机路径（规则文档里单独出现的 `/Users/` 字样不算）；拒绝 Git LFS | 改了扩展名的权重、`git add -f`、本机路径泄露 |
+| L2 | pre-commit 钩子 `tools/guard/scan.py`（只用标准库）：按**文件魔数**识别 zip + `data.pkl`、pickle、safetensors 头、RIFF/WAVE、`model.mil`、`coremldata.bin`、protobuf；二进制大小上限 + sha256 白名单；扫描带用户名段的主机路径与非空 `DEVELOPMENT_TEAM`；拒绝 Git LFS | 改了扩展名的权重、`git add -f`、本机路径与个人签名泄露 |
 | L3 | CI 对整棵树和 PR 里的每个 commit 跑同一个扫描器 | 没装钩子的贡献者 |
 | L4 | 导出器发现输出路径在 git 工作区内就拒绝写入（默认写到 `~/Library/Application Support/gsv-apple/` 或用户指定的外部目录） | 工具自己把模型生成进仓库 |
 | L5 | 测试只用运行时现场生成的随机小权重 | "为了测试先放一个小模型" |
@@ -465,12 +372,12 @@ PyTorch 与原生 Apple 运行时同在一个进程会触发已记录的 GIL 问
 
 ```text
 gsv-apple/
-├── AGENTS.md  README.md  LICENSE (MIT)  NOTICE  Package.swift
+├── AGENTS.md  README.md  README.zh-CN.md  LICENSE (MIT)  NOTICE  Package.swift
 ├── .gitignore
 ├── .github/workflows/             # guard.yml, release-openjtalk.yml
 ├── docs/
 │   ├── architecture.md            # this file
-│   └── adr/                       # ADR-0001, ADR-0002
+│   └── adr/                       # ADR-0001..0003
 ├── schemas/
 │   ├── voicebundle-1.schema.json
 │   └── export-policy-1.schema.json
@@ -531,7 +438,7 @@ gsv-apple/
      - `v0.1.2` 暂不合入早停缓解逻辑，`C'_0.60`（以及必要时的引号感知分句）保留在 Issue #1 中待人工试听与多音色验证后决策。
 10. **`GSVAudio` 迟到回调与引擎恢复（已在 `v0.1.2` 修复，见 [ADR-0003](adr/0003-audio-lifecycle-and-sampler-top-p-parity.md) 与 Issue #2）**：`AudioStreamPlayer` 新增携带代次的 `onPlaybackCompletedWithGeneration` / `onStarvationChangedWithGeneration` 及引擎恢复中断钩子 `onPlaybackInterrupted`（兼容原有回调签名），正常播完即清空 `activeUtteranceID` 避免空闲恢复误触发，`recoverAudioEngine()` 在释放锁与取消旧 token 后通知中断（覆盖活跃流式与 `.drainingTail` 阶段）；`StreamingSynthesizerCoordinator` 改为按 `(utteranceID, playerGenerationID)` 校验所有回调与 `currentClockAnchor()`，引入单调 `highestPlayerGenerationID` 线性化并发 `speak`/`stop`，并通过 `TerminalEventGate` 与 `completion(.success)` 取消态清理保证每条话语最多触发一次终止回调且回调前即清空活跃状态。
 
-## 12. 独立交付、开发路线与本地调优工作台（2026-11-20 追加）
+## 12. 独立交付边界与本地调优工作台
 
 ### 12.1 从自己的权重到 iPhone 出声
 
@@ -544,19 +451,7 @@ gsv-apple/
 | iPhone 播放 | PCM → 有序播放、播放时钟、播完事件 | 独立示例由播放器管理音频会话；嵌入已有录音或播放功能的 App 时，应支持由宿主管理，包括引擎重启路径。宿主也可直接消费 PCM。 |
 | 宿主产品 | 对话或业务事件 → 要说的文本与声音提示 | Agent 的轮次、进度播报取舍、表演排队、情绪到表情的映射、嘴型与 Live2D 属于宿主。SDK 的队列只需理解音频的顺序、容量和取消。 |
 
-### 12.2 当前基础与后续顺序
-
-第 1 页的 M0 状态是 11 月 18 日的快照。下表按 11 月 20 日工作树记录源码和测试的覆盖范围；真实权重的独立导出、iPhone 性能和人工试听分别验收。
-
-| 步骤 | 当前可读的实现 | 下一项可验收交付 |
-|---|---|---|
-| M0 合同与仓库检查 | 两份 schema、三份策略预设、Python/Swift 装箱单校验、仓库扫描器及其测试。 | 把现有扫描器接入提交钩子与 CI，补齐开源许可和第三方声明。 |
-| M1 导出 | Python 已有子进程运行器、插件接口、分桶与窗口规划、内存估算、数值指标及人工审核状态。 | 先用形状忠实的小型合成权重跑通 VITS 家族和 Core ML 后端，再用本地真实权重导出。固定 token 和噪声核对有效区、滑窗接缝与波形。 |
-| M2 运行时 | GSVRuntime 已有采样器、串行 worker、取消、内存管理及前端协议。GSVAudio 有分块播放器和协调器；MockBackend 供多采样率、抢占、背压与内存测试。 | 接真实后端前补足宿主音频会话接管，验证并发开始/停止、任务取消、异常 bundle 加载及空闲后的资源回收。 |
-| M3 独立出声与用户入口 | 已有导出策略和指标可供多个入口复用。 | 接上真实 Swift Core ML 后端、VITS 流水线及日语前端，用音素夹具核对词典、符号表和 ID；通过空白 iPhone App 用例。先让 CLI 产出可复现的单轮报告，再让 Studio 与 skill 驱动同一条命令链。 |
-| M4 新后端与家族 | 合同预留后端能力、家族配置和不同采样率。 | 分别验证 Core AI 和 CFM。一次更换一条轴，用同一份输入比较结果，按实测写明支持组合。 |
-
-### 12.3 Studio 让调优参数可以听、可以量
+### 12.2 Studio 让调优参数可以听、可以量
 
 Studio 是运行在 Mac 上的本地 WebUI。用户选择权重、声音提示、代表性短句和长句，取得一份能正常出声的基准，再提出本轮要优化的目标，例如「减少点播放后的等待」或「降低峰值内存」。页面调用与 CLI 相同的规划、导出和验证流程。Mac 试跑和 iPhone 真机测量分别标记设备与系统，便于判断某份配置适用于哪台设备。
 
@@ -569,7 +464,7 @@ Studio 是运行在 Mac 上的本地 WebUI。用户选择权重、声音提示�
 | 生成这一小段时，需要前后看多远 | 感受野 | 依据卷积结构算出边缘需要多少上下文。窗口左右各多带一段相邻帧，丢弃受边界影响的输出；用固定输入与整段生成对照，听接缝有无杂音。 |
 | 允许哪些芯片单元参与 | Apple Neural Engine（ANE）与计算单元策略 | 按模型模块选择允许的 CPU、GPU、ANE 组合。页面分别显示允许配置、可获得的执行观测和真机耗时；无法观测的归属标记为未知。 |
 
-### 12.4 每轮保留一份可复听的 A/B
+### 12.3 每轮保留一份可复听的 A/B
 
 1. **建立配对。** 第一轮以经验证的基准为参照；之后默认用上一次用户接受的配置对比候选。固定权重、参考声音、测试文本和采样参数，尽量一次只改一个策略维度。保留短句、长句及跨窗口的样本。
 2. **生成两套音频。** 数值核对沿用固定输入的 PyTorch 与 Apple 独立进程；试听走完整文本到波形流程，两侧用同一组记录好的种子自由采样。不同后端仍可能生成不同 token，可重听多组配对。基准音频只有在输入、种子和运行配置一致时复用。

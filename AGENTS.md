@@ -1,10 +1,9 @@
 # AGENTS.md -- gsv-apple contributor and agent rules
 
-gsv-apple is an open-source toolkit that ports user-trained GPT-SoVITS voices to
-Apple Silicon (Mac export factory) and ships a Swift runtime SDK (`GSVKit`) for
-iPhone / Mac. These rules are binding for humans and coding agents. Architecture
-background lives in [docs/architecture.md](docs/architecture.md); the contract
-lives in [schemas/voicebundle-1.schema.json](schemas/voicebundle-1.schema.json)
+gsv-apple ports user-trained GPT-SoVITS voices to Apple Silicon (Mac Python
+export factory) and ships a Swift 6 runtime SDK (`GSVKit`) for iPhone and Mac.
+Architecture and known trade-offs live in [docs/architecture.md](docs/architecture.md);
+contracts live in [schemas/voicebundle-1.schema.json](schemas/voicebundle-1.schema.json)
 and [schemas/export-policy-1.schema.json](schemas/export-policy-1.schema.json).
 
 ## 1. Priorities and review discipline
@@ -51,176 +50,86 @@ the actual call paths, and externally observable behavior.
 
 ## 2. Immutable Base vs Pluggable Extensions
 
-### 2.1 Immutable Base (changes require the process in 2.5)
-
-| Layer | Modules | Must never import / depend on |
-| --- | --- | --- |
-| Python base | `gsv_apple.core`: schema + semantic validation, plugin registry, subprocess stage runner, generic planners (buckets, window, precision matrix), two-ruler metrics framework, guard scanner | `torch`, `coremltools`, `coreai_torch`, any `gsv_apple.plugins.*` |
-| Swift `GSVRuntime` | manifest decoding; `InferenceBackend` / `ModelFamilyPipeline` / `TextFrontend` protocols; opaque `TensorHandle`; reusable stage runners; zero-allocation sampler; cancellation; serial worker; hardware scheduler; `MemoryBudgetManager` | `CoreML`, `CoreAI`, any family / backend / frontend target |
-| Swift `GSVAudio` | `AudioStreamPlayer` (sample-rate agnostic `AVAudioEngine`, cancellable bounded backpressure, `.dataPlayedBack` completion, hardware playback sample clock) and `StreamingSynthesizerCoordinator`, with one optional `onPCMChunkScheduled` callback | same as above |
-| Contract | `schemas/*.schema.json`, `docs/contract/` | -- |
-
-Out of scope for gsv-apple: avatar / character rendering, mouth or facial
-animation, and expression or emotion routing. Host apps build these on top of
-`onPCMChunkScheduled`; do not add such code, types, or assets to this repo.
-
-### 2.2 Pluggable Extensions (four axes)
-
-| Axis | Kind | Examples |
-| --- | --- | --- |
-| `ModelFamily` | code plugin (Python + Swift) | `gsv-vits` (v1 / v2 / v2Pro / v2ProPlus), `gsv-cfm` (v3 / v4) |
-| `AppleBackend` | code plugin (Python + Swift) | `coreml` (iOS 18+), `coreai` (iOS 27+, experimental) |
-| `LanguageFrontend` | code plugin (Python + Swift) | `ja-openjtalk` |
-| `ExportPolicy` | data only (`policies/presets/*.yaml`, resolved into the manifest) | buckets, vocoder window, precision, compute units, CFM steps, memory policy |
-
-Rules:
-
-- Families are named by architecture, not upstream version number (v2Pro /
-  v2ProPlus shipped after v4 yet remain VITS). A new upstream version becomes a
-  new `variant` (minor schema bump) only after a real checkpoint is inspected.
-- Plugins depend on the base; the base never depends on plugins. Plugins never
-  monkeypatch, subclass-to-override, or reach into private base state.
-- A family adds Swift code only for family semantics (explicit pipeline,
-  bucket key, voice-prompt tensor schema). It never reimplements playback,
-  cancellation, scheduling, or memory management.
-- Backends own graph capture and compiler passes (`torch.jit.trace` + MIL
-  passes + `coremlcompiler` for coreml; `torch.export` + `coreai-build` for
-  coreai). Families own the math and must provide control-flow-free,
-  static-shape `nn.Module` wrappers usable by both backends.
-
-### 2.3 No hardcoded model facts outside plugins and manifests
-
-Never hardcode in base code: sample rate (24 kHz / 32 kHz / 48 kHz), hop size,
-bucket tables, window size / halo, KV capacity, precision, compute units,
-model or function file names, tensor names, symbol tables, or voice-prompt
-names. These come from `bundle_manifest.json` or the resolved policy.
-Voice-prompt names are free-form strings, never Swift enums. Do not encode
-constants for unreleased or unverified upstream versions.
-
-### 2.4 Contract changes
-
-Structural rules belong in the JSON Schemas; cross-field rules (e.g.
-`window.frames == core + 2 * halo`, `halo >= receptive_field_frames`, ascending
-buckets, function templates resolving to declared functions) belong in the
-Python semantic validator and the Swift manifest decoder, and both must agree.
-Follow the versioning table in the architecture doc.
-
-### 2.5 Changing the base
-
-A base change requires all of: a short ADR in `docs/adr/`, a schema version
-decision (patch / minor / major), the full synthetic test suite passing, and
-explicit user approval. Prefer adding a plugin or a policy field.
+- **Immutable Base** (`python/gsv_apple/core`, `tools/guard`, Swift `GSVRuntime`,
+  Swift `GSVAudio`, `schemas/*.schema.json`): import isolation and zero
+  hardcoded model facts (sample rates, hop/window/bucket constants, artifact or
+  symbol-set names) are mechanically enforced by `python/tests/test_import_boundary.py`.
+  Voice-prompt names are free-form strings, never enums. Do not encode constants
+  for unverified upstream versions.
+- **Out of scope**: avatar/character rendering, mouth/facial animation, and
+  emotion routing belong in host apps on top of `onPCMChunkScheduled`.
+- **Changing the base** requires all of: an ADR in `docs/adr/`, a schema version
+  decision (patch / minor / major), the full synthetic test suite passing, and
+  explicit user approval. Prefer adding a plugin or policy field.
+- **Four extension axes** (plugins depend on base; never monkeypatch or reach
+  into private base state):
+  - `ModelFamily` (`gsv-vits`, `gsv-cfm`): named by architecture, not upstream
+    version (`v2Pro`/`v2ProPlus` remain VITS); add a `variant` only after
+    inspecting a real checkpoint. Owns model math via control-flow-free,
+    static-shape `nn.Module` wrappers shared across backends, plus minimal Swift
+    family semantics (pipeline, bucket key, prompt schema) without
+    reimplementing playback, cancellation, scheduling, or memory management.
+  - `AppleBackend` (`coreml`, `coreai`): owns graph capture and compiler passes
+    (`torch.jit.trace` + MIL passes + `coremlcompiler`; `torch.export` +
+    `coreai-build`).
+  - `LanguageFrontend` (`ja-openjtalk`): text to phoneme IDs + symbol-set check.
+  - `ExportPolicy` (`policies/presets/*.yaml`): data-only tuning resolved into
+    `bundle_manifest.json`.
+- **Contract changes**: structural rules belong in JSON Schemas; cross-field
+  invariants must match in both `python/gsv_apple/core/contract.py` and
+  `VoiceBundleManifest.swift` with golden tests.
 
 ## 3. Runtime performance and memory rules (GSVKit)
 
-- Static dispatch on hot paths: pipelines are generic over
-  `Backend: InferenceBackend`; no `any` existentials, type-erased tensors,
-  dictionary lookups, or string formatting inside per-token, per-ODE-step, or
-  per-window loops. Resolve function names, buckets, and tensor bindings once
-  at load time. Mark cross-module hot functions `@inlinable` /
-  `@usableFromInline`.
-- Zero heap allocations per GPT step in our code: preallocated
-  `UnsafeMutableBufferPointer` scratch buffers, Accelerate `vDSP` / `vForce`
-  for sampling math, inputs created once and mutated in place, outputs written
-  into preallocated buffers (`outputBackings` / `outputViews`). Prove it with
-  an allocation-counting test.
-- Inter-stage tensors stay backend-owned (`TensorHandle`); copy to host memory
-  only for sampling logits and final PCM.
-- Wrap every Objective-C-bridged backend call inside loops in
-  `autoreleasepool { }`.
-- Compute units are per artifact and come from the manifest. Defaults:
-  stateful GPT step on `cpu_and_gpu`; static vocoder windows on `all` /
-  `cpu_and_neural_engine`.
-- `MemoryBudgetManager` is mandatory: LRU bucket cache bounded by
-  `max_resident_buckets`, `DispatchSource` memory-pressure monitoring,
-  `os_proc_available_memory()` gating of prewarm, scratch-pool shrinking, KV
-  state lifecycle. Pressure handlers only set an atomic flag; reclamation runs
-  at safe points on the inference queue. Never evict a bucket or state that
-  is currently executing.
-- Cancellation and pressure checks share the same safe points: every GPT step,
-  every ODE step, every vocoder window, and between stages.
-- Report performance with numbers (TTFA, RTF, per-step ms, physical memory
-  footprint, Jetsam survival) and the device / OS used. "Faster" without a
-  measurement is not a result.
+- **Static dispatch on hot paths**: pipelines are generic over
+  `Backend: InferenceBackend` (hot-path `any` existentials are forbidden by CI);
+  avoid dictionary lookups or string formatting inside per-token, per-ODE-step,
+  or per-window loops. Resolve function names, buckets, and bindings once at
+  load time; mark cross-module hot functions `@inlinable` / `@usableFromInline`.
+- **Zero heap allocations per GPT step** in our code: preallocated
+  `UnsafeMutableBufferPointer` scratch, Accelerate `vDSP` / `vForce`, in-place
+  input mutation, preallocated `outputBackings` / `outputViews`, proven by an
+  allocation-counting test.
+- Keep inter-stage `TensorHandle` storage backend-owned (copy to host only for
+  sampling logits and final PCM), and wrap every Objective-C-bridged backend
+  call inside loops in `autoreleasepool { }`.
+- Per-artifact compute units come from the manifest (defaults: stateful GPT step
+  on `cpu_and_gpu`; static vocoder windows on `all` / `cpu_and_neural_engine`).
+- `MemoryBudgetManager`: `max_resident_buckets` LRU + pinned base tier,
+  `os_proc_available_memory()` prewarm gate, scratch shrinking, KV lifecycle.
+  Pressure handlers only set an atomic flag; reclamation and cancellation share
+  safe points on the inference queue (every GPT step, ODE step, vocoder window,
+  and stage boundary). Never evict an executing bucket or state.
+- Performance claims require numbers (`TTFA`, `RTF`, per-step ms,
+  `phys_footprint`, Jetsam survival) and the device / OS measured.
 
-## 4. Process isolation (GIL rule)
+## 4. Process isolation, two rulers, and testing
 
-- PyTorch work (loading checkpoints, golden outputs, graph capture) and native
-  Apple runtime work (Core ML / Core AI prediction, compiled-model validation)
-  run in separate processes. The base stage runner enforces this; never add
-  in-process shortcuts.
-- Exchange data through files in a temporary directory outside the repository
-  plus a small JSON descriptor.
-- Upstream GPT-SoVITS code that may write files runs from a local temporary
-  copy pinned to the commit declared by the family plugin. Never modify the
-  user's checkpoint directory or upstream checkout.
+- **GIL process isolation**: PyTorch work and native Apple runtime prediction /
+  compiled-model validation must run in separate processes via the base stage
+  runner, exchanging files + JSON in an out-of-repo temp dir. Run upstream
+  GPT-SoVITS from a pinned temporary copy; never mutate user checkpoints or
+  upstream checkouts.
+- **Two rulers**: numeric parity (fixed inputs vs PyTorch) proves conversion
+  correctness; human ear review (blind A/B) gates precision/policy choices.
+  `quality_gate.ear_review` stays `pending` until explicit user approval.
+- **Synthetic-weight testing**: each family provides a seeded, shape-faithful
+  (real kernel sizes, dilations, upsample rates, hop, mask logic) width-shrunk
+  tiny-model factory covering bucket padding invariance, window seam equivalence
+  (`halo >= receptive_field`), zero MIL negative axes, and dual-process parity.
+  Swift base tests use `MockBackend` across 24/32/48 kHz plus zero-allocation,
+  pressure, LRU, and prewarm gates. Real-bundle tests are opt-in
+  (`GSV_REAL_BUNDLE`).
 
-## 5. Two rulers: numeric parity vs human ear review
+## 5. Zero-Weight & Zero-Host-Path firewall
 
-- Numeric ruler: fixed inputs (same semantic tokens, same noise) compared
-  against PyTorch (max abs error, SNR, 4-16 kHz LSD, KL, Top-1 agreement).
-  This proves the conversion is correct.
-- Ear ruler: free sampling judged by the user on the blind A/B page. This
-  decides whether precision / policy choices are acceptable.
-- `quality_gate.ear_review` stays `pending` until the user approves. Always
-  distinguish "ran successfully" from "user-reviewed audio quality".
-
-## 6. Zero-Weight and Zero-Host-Path firewall
-
-Absolutely no real model data enters this repository or its history:
-checkpoints (`.ckpt`, `.pth`, `.pt`, `.safetensors`), Apple models
-(`.mlmodel`, `.mlpackage`, `.mlmodelc`, `.aimodel`, `.aimodelc`), voice-prompt
-features (`.bin`, `.npy`), audio (`.wav` and others), dictionaries
-(`user.dict`, `naist-jdic`), prebuilt frameworks (`OpenJTalk.xcframework`), or
-character / scene assets.
-
-| Layer | Mechanism |
-| --- | --- |
-| L1 | `.gitignore` extension and directory denylist |
-| L2 | pre-commit `tools/guard/scan.py` (stdlib only): magic bytes (zip + `data.pkl`, pickle, safetensors header, RIFF/WAVE, `model.mil`, `coremldata.bin`, protobuf), binary size cap with sha256 allowlist, host-path regex requiring a user segment (e.g. `/Users/<name>/`), LFS filter rejection |
-| L3 | CI runs the same scanner on the full tree and every commit in a PR |
-| L4 | Exporters refuse any output path inside the git work tree |
-| L5 | Tests use only synthetic weights generated at test time |
-
-Rules:
-
-- Never `git add -f` an ignored file. Never add `!` re-include rules for
-  weight, audio, feature, dictionary, or asset patterns.
-- Never write absolute host paths into tracked files, manifests, committed
-  logs, or fixtures. Manifests record sha256 digests, never paths; the schema
-  forbids absolute, home-relative, and `..` paths.
-- Real-bundle tests are opt-in and local only (e.g. `GSV_REAL_BUNDLE`),
-  skipped by default.
-- Do not read or reference private workspaces or mounted drives outside this
-  repository unless the user explicitly asks for that specific path.
-
-## 7. Synthetic-weight testing
-
-- Each family provides a seeded tiny-model factory that is shape-faithful
-  (same kernel sizes, dilations, upsample rates, hop, mask logic) but
-  width-shrunk, writing checkpoints in the real on-disk format to a temp dir.
-- Required property tests: padding / mask invariance per bucket, window seam
-  equivalence with halo >= computed receptive field, zero negative axes after
-  the Core ML MIL pass, backend-vs-PyTorch numeric parity, schema golden files
-  (examples and presets validate).
-- Swift base tests use a deterministic `MockBackend` and run at 24 kHz,
-  32 kHz, and 48 kHz. They also cover zero allocations per GPT step, simulated
-  memory-pressure events, LRU residency limits, and prewarm gating.
-
-## 8. Efficient inspection and terminal use
-
-- Choose the smallest relevant directory and file type before searching.
-  Start with `docs/`, `schemas/`, `policies/`, then the specific plugin.
-- Prefer `rg` / `rg --files`. Check `command -v rg` once per session; if it is
-  unavailable, use scoped `grep` / `find` and report the missing tool.
-- Exclude `.git`, `.venv`, `.build`, outputs, caches, and generated assets.
-- Locate symbols first, then read 80-200 lines around them. If output is
-  truncated, narrow the query instead of repeating a broad command.
-- Use the project virtual environment's Python for installed dependencies;
-  system Python only for confirmed standard-library tasks.
-- Locate installed packages with `importlib.util.find_spec` or `__file__`; do
-  not import scripts with execution side effects just to locate code.
-- Use quoted heredocs for multiline Python; reserve `python -c` for short
-  expressions.
-- Distinguish missing commands, Python errors, and sandbox denials. Do not
-  request a sandbox bypass because a command was not found.
+- Zero checkpoints, compiled Apple models, voice-prompt blobs, audio,
+  dictionaries, prebuilt `XCFramework`s, character assets, non-empty
+  `DEVELOPMENT_TEAM`, or concrete host user paths may enter this repository or
+  its git history (enforced by `.gitignore`, `tools/guard/scan.py` +
+  `--history`, CI `guard.yml`, and exporter worktree refusal).
+- Never `git add -f` ignored files, add `!` re-include rules for binary/asset
+  patterns, or read/reference private workspaces or mounted drives outside this
+  repo unless the user explicitly asks for that path.
+- Run Python commands with `-B` / `PYTHONDONTWRITEBYTECODE=1` (using the project
+  `.venv` for third-party dependencies) so `.pyc` files never pollute the tree.
